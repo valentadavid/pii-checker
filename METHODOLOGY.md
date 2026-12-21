@@ -65,7 +65,7 @@ Tip: use filtering in Excel to quickly see the columns labelled as PII.
 
 The pipeline is model-agnostic (any Ollama-served model) — accuracy and speed both depend on which model is used.
 
-For our paper — [*On the Prevalence of Personally Identifiable Information (PII) in the Social Sciences*](https://www.econstor.eu/handle/10419/343373) — we used **Gemma 4 31B**. We separately ran an offline test pass with **Gemma 4 e4b** (a smaller model, viable on consumer-level hardware) and the results are promising. A proper systematic comparison of model performance is still in progress and will be reported separately.
+For our paper — [*On the Prevalence of Personally Identifiable Information (PII) in the Social Sciences*](https://www.econstor.eu/handle/10419/343373) — we used **Gemma 4 31B**. We separately ran an offline test pass with **Gemma 4 e4b** (a smaller model, viable on consumer-level hardware) but the results were mixed, using larger models such as **Gemma 4 26B-A4B** is therefore preferable. A proper systematic comparison of model performance is still in progress and will be reported separately.
 
 ## What this tool does and doesn't do
 
