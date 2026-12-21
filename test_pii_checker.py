@@ -1,6 +1,7 @@
 # test_pii_checker.py
 # Unit tests for the whole tool: model selection, folder argument, hashing, output sheets,
-# pattern checks and GPS detection. No Ollama, network or real data needed.
+# pattern checks, GPS detection and the .dta string padding check. No Ollama, network or real
+# data needed.
 # Run with: python -m pytest -q
 
 import builtins
@@ -181,3 +182,130 @@ def test_llm_usage_accumulates_and_resets():
     assert u == {'llm_calls': 2, 'llm_prompt_tokens': 30, 'llm_completion_tokens': 6, 'llm_time_s': 2.0}
     llm_client.reset_usage()
     assert llm_client.get_usage()['llm_calls'] == 0
+
+
+def _stata_replace(path, old, new, rest=None):
+    # what Stata leaves when `old` is replaced by the shorter `new`: new value, NUL, then the
+    # rest of the old bytes (or `rest`, to simulate other leftover content)
+    raw = path.read_bytes()
+    assert raw.count(old) == 1
+    tail = old[len(new) + 1:] if rest is None else rest
+    path.write_bytes(raw.replace(old, new + b'\x00' + tail))
+
+
+def _write_dta(path, df, version, **kw):
+    # pandas writes 114/117/118/119; 115 has the same layout as 114 apart from the format byte
+    df.to_stata(path, write_index=False, version=114 if version == 115 else version, **kw)
+    if version == 115:
+        raw = path.read_bytes()
+        path.write_bytes(bytes([115]) + raw[1:])
+
+
+_PEOPLE = {'id': [1, 2, 3], 'name': ['Alice Example', 'Bob Sample', 'Carol Test']}
+
+
+def test_dta_padding_clean_file_has_no_findings(tmp_path):
+    import pandas as pd
+    from dta_padding import check_dta_padding
+    for version in [114, 115, 117, 118, 119]:
+        f = tmp_path / f"clean_{version}.dta"
+        _write_dta(f, pd.DataFrame(_PEOPLE), version, variable_labels={'name': 'Respondent name'})
+        assert check_dta_padding(str(f)) == [], version
+
+
+def test_dta_padding_flags_overwritten_value_without_returning_it(tmp_path):
+    import pandas as pd
+    from dta_padding import check_dta_padding
+    for version in [114, 115, 117, 118, 119]:
+        f = tmp_path / f"replaced_{version}.dta"
+        _write_dta(f, pd.DataFrame(_PEOPLE), version)
+        _stata_replace(f, b'Bob Sample', b'x')  # leaves 'b Sample' in the padding
+        rows = check_dta_padding(str(f))
+        assert rows == [{'variable': 'name', 'location': 'values', 'n_flagged': 1, 'rows': '2'}], version
+        assert 'Sample' not in str(rows)
+
+
+def test_dta_padding_flags_long_digit_runs(tmp_path):
+    import pandas as pd
+    from dta_padding import check_dta_padding
+    f = tmp_path / "phone.dta"
+    _write_dta(f, pd.DataFrame({'phone': ['5550001234', 'n/a']}), 118)
+    _stata_replace(f, b'5550001234', b'x')  # leaves 8 digits
+    assert check_dta_padding(str(f)) == [{'variable': 'phone', 'location': 'values', 'n_flagged': 1, 'rows': '1'}]
+
+
+def test_dta_padding_ignores_visible_content_and_binary_noise(tmp_path):
+    import pandas as pd
+    from dta_padding import check_dta_padding
+    f = tmp_path / "noise.dta"
+    _write_dta(f, pd.DataFrame({'answer': ['Strongly agree', 'Somewhat agree', 'Bob Sample']}), 118)
+    _stata_replace(f, b'Somewhat agree', b'Agree')  # leaves 'at agree' — 'agree' is visible elsewhere
+    _stata_replace(f, b'Bob Sample', b'x', rest=b'\x01\x02\xfe\xff\x10\x00\x00\x00')  # binary noise
+    assert check_dta_padding(str(f)) == []
+
+
+def test_dta_padding_flags_free_text_in_header_fields(tmp_path):
+    import pandas as pd
+    from dta_padding import check_dta_padding
+    for version in [114, 118]:
+        f = tmp_path / f"label_{version}.dta"
+        _write_dta(f, pd.DataFrame(_PEOPLE), version, variable_labels={'name': 'Interviewer comment'})
+        _stata_replace(f, b'Interviewer comment', b'ok')  # leaves 'terviewer comment'
+        assert check_dta_padding(str(f)) == [
+            {'variable': 'name', 'location': 'variable label', 'n_flagged': 1, 'rows': ''}], version
+        # an old variable name alone is a single identifier, not free text
+        g = tmp_path / f"renamed_{version}.dta"
+        _write_dta(g, pd.DataFrame({'respondent_fullname': ['n/a', 'n/a']}), version)
+        _stata_replace(g, b'respondent_fullname', b'v')
+        assert check_dta_padding(str(g)) == [], version
+
+
+def test_dta_padding_lists_first_rows_only(tmp_path):
+    import pandas as pd
+    from dta_padding import check_dta_padding, MAX_ROWS_LISTED
+    n = MAX_ROWS_LISTED + 5
+    f = tmp_path / "many.dta"
+    _write_dta(f, pd.DataFrame({'name': [f"Person{i:03d} Hidden" for i in range(n)] + ['Visible Value']}), 118)
+    for i in range(n):
+        _stata_replace(f, f"Person{i:03d} Hidden".encode(), b'x')
+    (row,) = check_dta_padding(str(f))
+    assert row['n_flagged'] == n
+    assert row['rows'] == ', '.join(str(i) for i in range(1, MAX_ROWS_LISTED + 1)) + ' (+5 more)'
+
+
+def test_dta_padding_unsupported_and_malformed_files(tmp_path):
+    import pytest
+    import pandas as pd
+    from dta_padding import check_dta_padding
+    old = tmp_path / "old.dta"
+    old.write_bytes(bytes([113]) + b'\x00' * 200)  # Stata 8-9 format, not supported
+    assert check_dta_padding(str(old)) == []
+    broken = tmp_path / "broken.dta"
+    _write_dta(broken, pd.DataFrame(_PEOPLE), 118)
+    raw = broken.read_bytes()
+    broken.write_bytes(raw[:len(raw) - 120])  # cut inside the data
+    with pytest.raises(Exception):
+        check_dta_padding(str(broken))
+
+
+def test_run_package_reports_padding_without_its_text(tmp_path, monkeypatch):
+    import pandas as pd
+    import main
+    pkg = tmp_path / "pkg"
+    pkg.mkdir()
+    f = pkg / "data.dta"
+    _write_dta(f, pd.DataFrame(_PEOPLE), 118)
+    _stata_replace(f, b'Bob Sample', b'x')
+    (pkg / "copy.dta").write_bytes(f.read_bytes())  # duplicate file: result copied, not re-checked
+    monkeypatch.setattr(main, 'check_column',
+                        lambda *a, **k: {'evaluation': 'not_pii', 'reasoning': 'stub', 'tabulation': ''})
+    out = tmp_path / "pii_checker_results.xlsx"
+    summary = main.run_package(str(pkg), str(out), provider='test')
+    assert summary['n_padding'] == 2
+    sheets = pd.read_excel(out, sheet_name=None)
+    assert list(sheets) == ['Overview', 'Results', 'Padding', 'Metadata']
+    assert sheets['Padding']['duplicate_of'].fillna('').tolist().count('') == 1
+    overview = dict(zip(sheets['Overview']['Metric'], sheets['Overview']['Value']))
+    assert overview['Flagged: hidden text in .dta padding'] == 2
+    cells = ' '.join(str(v) for sheet in sheets.values() for v in sheet.values.ravel())
+    assert 'Sample' not in cells

@@ -13,7 +13,7 @@
 #   1. Unzip any archive files in the folder
 #   2. Clean junk files
 #   3. Build file list and find duplicates
-#   4. First pass — process primary files only
+#   4. First pass — process primary files only (.dta files also get a string padding check)
 #   5. Second pass — copy results for duplicate files
 #   6. Save results to both package folder and central folder
 
@@ -61,6 +61,7 @@ from unzip_package import unzip_folder, _get_handler
 from find_duplicities import find_duplicities, sha256_file
 from version import __version__
 from clean_package import clean_folder
+from dta_padding import check_dta_padding
 from llm_client import DEFAULT_PROVIDER, DEFAULT_MODEL, OLLAMA_ENDPOINTS, reset_usage, get_usage, get_ollama_model_memory
 import platform
 
@@ -227,6 +228,7 @@ _OVERVIEW_FIELDS = [
     ('n_direct_pii'      , 'Flagged: direct PII'),
     ('n_indirect'        , 'Flagged: possible indirect PII'),
     ('n_internal_id'     , 'Flagged: internal ID'),
+    ('n_padding'         , 'Flagged: hidden text in .dta padding'),
     ('n_warnings'        , 'Warnings'),
     ('n_errors'          , 'Errors'),
     ('model'             , 'LLM model'),
@@ -242,7 +244,7 @@ def _build_overview(metadata) -> pd.DataFrame:
     return pd.DataFrame(rows)
 
 
-def save_results(results, issues, output_path, metadata=None):
+def save_results(results, issues, output_path, metadata=None, padding=None):
     with pd.ExcelWriter(output_path, engine='openpyxl') as writer:
         if metadata:
             _build_overview(metadata).to_excel(writer, sheet_name='Overview', index=False)
@@ -251,6 +253,8 @@ def save_results(results, issues, output_path, metadata=None):
         else:
             pd.DataFrame([{'message': 'No variables were evaluated'}]).to_excel(
                 writer, sheet_name='Results', index=False)
+        if padding:
+            pd.DataFrame(padding).to_excel(writer, sheet_name='Padding', index=False)
         if issues:
             pd.DataFrame(issues).to_excel(writer, sheet_name='Issues', index=False)
         if metadata:
@@ -301,7 +305,7 @@ def run_package(folder_path, output_path, central_output_path=None, temp_base=No
     n_columns_total = 0
     n_columns_candidate = 0
 
-    def _update_metadata(files, n_data_files, n_duplicates, results):
+    def _update_metadata(files, n_data_files, n_duplicates, results, padding):
         """Refreshes the counts — called before every save, so a partial-results save
         mid-run shows the numbers so far."""
         metadata.update({
@@ -313,14 +317,15 @@ def run_package(folder_path, output_path, central_output_path=None, temp_base=No
             'n_files_not_loaded' : len(files) - n_duplicates - n_data_files,
             'n_columns_total'    : n_columns_total,
             'n_columns_candidate': n_columns_candidate,
+            'n_padding'          : len(padding),
             **_count_results(results, issue_collector.issues),
         })
 
-    def _finalize_metadata(files, n_data_files, n_duplicates, results):
+    def _finalize_metadata(files, n_data_files, n_duplicates, results, padding):
         ended_at = datetime.datetime.now()
         metadata['ended'] = ended_at.strftime('%Y-%m-%d %H:%M:%S')
         metadata['duration_s'] = round((ended_at - started_at).total_seconds(), 1)
-        _update_metadata(files, n_data_files, n_duplicates, results)
+        _update_metadata(files, n_data_files, n_duplicates, results, padding)
         metadata.update(get_usage())
         if provider == 'ollama':
             metadata.update(get_ollama_model_memory(model))
@@ -386,6 +391,8 @@ def run_package(folder_path, output_path, central_output_path=None, temp_base=No
 
         results = []
         primary_results = {}
+        padding = []
+        primary_padding = {}
         n_data_files = 0
 
         # --- Step 7: first pass — process primaries ---
@@ -394,6 +401,20 @@ def run_package(folder_path, output_path, central_output_path=None, temp_base=No
                 continue
 
             rel_path = os.path.relpath(file_path, temp_dir)
+
+            # --- Stata string padding: byte-level, independent of load_data and the LLM ---
+            if file_path.lower().endswith('.dta'):
+                try:
+                    primary_padding[file_path] = [{'file': rel_path, **row, 'duplicate_of': ''}
+                                                  for row in check_dta_padding(file_path)]
+                except Exception as e:
+                    logger.error("String padding check failed in %s: %s", rel_path, e)
+                    primary_padding[file_path] = []
+                if primary_padding[file_path]:
+                    logger.info("Hidden text in string padding: %d variable(s)/field(s) in %s",
+                                len(primary_padding[file_path]), rel_path)
+                padding.extend(primary_padding[file_path])
+
             loaded = load_data(file_path)
 
             if not loaded or isinstance(loaded, str):
@@ -479,9 +500,9 @@ def run_package(folder_path, output_path, central_output_path=None, temp_base=No
 
             primary_results[file_path] = file_results
 
-            if results:
-                _update_metadata(files, n_data_files, n_duplicates, results)
-                save_results(results, issue_collector.issues, output_path, metadata=metadata)
+            if results or padding:
+                _update_metadata(files, n_data_files, n_duplicates, results, padding)
+                save_results(results, issue_collector.issues, output_path, metadata=metadata, padding=padding)
 
         # --- Step 8: second pass — copy results for duplicates ---
         for file_path in files:
@@ -500,11 +521,14 @@ def run_package(folder_path, output_path, central_output_path=None, temp_base=No
                     dup_row['duplicate_of'] = rel_primary
                     results.append(dup_row)
 
+            for padding_row in primary_padding.get(primary, []):
+                padding.append({**padding_row, 'file': rel_path, 'duplicate_of': rel_primary})
+
         # --- Step 9: final save ---
-        _finalize_metadata(files, n_data_files, n_duplicates, results)
-        save_results(results, issue_collector.issues, output_path, metadata=metadata)
+        _finalize_metadata(files, n_data_files, n_duplicates, results, padding)
+        save_results(results, issue_collector.issues, output_path, metadata=metadata, padding=padding)
         if central_output_path:
-            save_results(results, issue_collector.issues, central_output_path, metadata=metadata)
+            save_results(results, issue_collector.issues, central_output_path, metadata=metadata, padding=padding)
 
         # --- build summary ---
         counts = _count_results(results, issue_collector.issues)
@@ -517,6 +541,7 @@ def run_package(folder_path, output_path, central_output_path=None, temp_base=No
             'n_direct_pii'  : counts['n_direct_pii'],
             'n_indirect'    : counts['n_indirect'],
             'n_internal_id' : counts['n_internal_id'],
+            'n_padding'     : len(padding),
             'n_warnings'    : counts['n_warnings'],
             'n_errors'      : counts['n_errors'],
             'model'         : f"{provider}/{model}",
@@ -612,7 +637,7 @@ def _save_overview(df, primary_path, max_fallbacks=5):
 _OVERVIEW_SUMMARY_COLUMNS = [
     'archive_files', 'archive_sizes_mb', 'archive_sha256s',
     'n_files_total', 'n_data_files', 'n_duplicates', 'n_checked',
-    'n_direct_pii', 'n_indirect', 'n_internal_id', 'n_warnings', 'n_errors',
+    'n_direct_pii', 'n_indirect', 'n_internal_id', 'n_padding', 'n_warnings', 'n_errors',
     'model', 'version', 'run_date', 'output_path',
 ]
 _OVERVIEW_COLUMNS = ['package_path', 'status', 'notes'] + _OVERVIEW_SUMMARY_COLUMNS
@@ -646,8 +671,8 @@ def run_folder(folder_path, provider=DEFAULT_PROVIDER, model=DEFAULT_MODEL,
     Columns: package_path, status, notes, plus every key in run_package's
     returned summary dict (archive_files, archive_sizes_mb, archive_sha256s,
     n_files_total, n_data_files, n_duplicates, n_checked, n_direct_pii,
-    n_indirect, n_internal_id, n_warnings, n_errors, model, version, run_date,
-    output_path).
+    n_indirect, n_internal_id, n_padding, n_warnings, n_errors, model, version,
+    run_date, output_path).
 
     'notes' is a free-text column, never written by this function — purely
     for a human to record why a package was marked 'skip'.
