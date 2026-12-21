@@ -29,6 +29,8 @@ It only searches for PII in tabular data. Documents such as `.pdf` or `.doc`, or
 
 Archives are unpacked automatically: `.zip`, `.7z`, `.tar`, `.tar.gz`, `.tgz`, `.tar.bz2`, and `.gz` (`.rar` is not supported — extract it manually first).
 
+Stata `.dta` files are also checked for text hidden in the padding of string fields. Stata does not clear the bytes after the end of a string value, so a value replaced by a shorter one (e.g. a name blanked during anonymization) can survive in the file without being visible in Stata. This check is deterministic and local — the leftover text is never sent to the LLM or written to the output (see [METHODOLOGY.md](METHODOLOGY.md)).
+
 ## Contents
 
 - [Requirements](#requirements)
@@ -116,14 +118,15 @@ After the startup check, you're asked to choose a mode:
 
 **2. Many packages in a folder** — point it at a folder containing multiple package subfolders (e.g. one subfolder per dataset/study). Each subfolder is processed the same way as single-package mode, with its own `pii_checker_results.xlsx`, and results are also rolled up into `pii_checker_overview.xlsx` in the parent folder.
 
-The overview file tracks a `status` per package (`pending`, `running`, `done`, `skip`, or an error state) plus summary counts (files found, duplicates, columns checked, and how many were flagged `direct_pii`/`possible_indirect`/`internal_id`). This makes the batch run **resumable** — if it's interrupted, just run it again and it picks up where it left off (any package left `running` is retried automatically).
+The overview file tracks a `status` per package (`pending`, `running`, `done`, `skip`, or an error state) plus summary counts (files found, duplicates, columns checked, how many were flagged `direct_pii`/`possible_indirect`/`internal_id`, and how many `.dta` variables or fields have hidden text in their padding). This makes the batch run **resumable** — if it's interrupted, just run it again and it picks up where it left off (any package left `running` is retried automatically).
 
 To re-run a package that's already finished (`done`, or any error state), manually edit its `status` cell back to `pending` and run the batch again — it'll be picked up on the next pass. To permanently exclude a package instead, set its status to `skip` and, optionally, record why in the `notes` column.
 
-Each `pii_checker_results.xlsx` has up to four sheets:
+Each `pii_checker_results.xlsx` has up to five sheets:
 
 - **Overview** — the key numbers for a reviewer: what was scanned, how many columns were flagged, and whether anything went wrong.
 - **Results** — one row per checked column, with the evaluation, the model's one-sentence reasoning, and the values it was shown, so you can audit *why* it made each call.
+- **Padding** — `.dta` variables and header fields with hidden text in their string padding, with the first affected observation numbers (only present if any were found). The hidden text itself is not shown.
 - **Issues** — warnings and errors from the run (only present if there were any).
 - **Metadata** — the complete record of how the file was produced (tool version, model, timing, archive hashes, token usage).
 

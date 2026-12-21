@@ -53,11 +53,23 @@ Independently of the LLM, deterministic pattern checks (Prolific/MTurk ID format
 
 **Possible GPS coordinates** (see step 2) use a separate prompt instead. The pair/land test is the evidence from the values, so each column is sent individually with only its name and label, not its values, and the LLM is asked whether they look like a latitude/longitude. `yes` and `unclear` (a generic name such as `v12`) are classified `direct_pii`; `no` (the name clearly indicates something else, e.g. a score column next to a real coordinate that happens to pair on land) is classified `not_pii`. If the LLM call fails, the column is kept as `direct_pii`. The LLM's one-sentence reasoning is shown in the output either way.
 
-**5. Output**
+**5. Stata string padding**
+
+Stata stores string variables (`str#`), variable names, formats, value-label names and variable labels in fixed-width fields. A value shorter than its field ends with a NUL byte, but Stata does not clear the bytes after it: when a value is replaced by a shorter one, or memory is reused, the rest of the old content stays in the saved file. Stata, pandas and pyreadstat stop reading at the NUL, so this text is invisible in the data but can be read from the raw file.
+
+Each `.dta` file is therefore also read byte by byte, independently of the column checks above:
+
+- For every string field, the bytes after the first NUL are split into words (3 or more letters) and digit runs (7 or more digits).
+- A field is flagged if one of these appears nowhere in the visible content of the same file (values, variable names, labels, value labels, notes, strLs). Leftovers that only repeat visible content, such as part of another observation's value, and binary noise are not flagged.
+- The leftover text is never sent to the LLM, logged or written to the output. The `Padding` sheet lists, per variable or header field, how many fields were flagged and the first observation numbers, so they can be inspected in the original file.
+- Shorter fragments are not detected, and a leftover word that also appears visibly in the same file is not flagged.
+- Supported: `.dta` formats 114–115 (Stata 10–12) and 117–119 (Stata 13 and later). Older formats are skipped.
+
+**6. Output**
 
 Every checked column gets a row in `pii_checker_results.xlsx` with its evaluation, the model's one-sentence reasoning, and the exact tabulation it was shown — so a flagged (or cleared) column can be audited. Columns skipped are not reported in the output file (except columns where filtering failed with an error, which get an `error` row).
 
-The file opens on an `Overview` sheet with the key numbers for review and ends with a `Metadata` sheet recording everything about the run (tool version and commit, model, timing, archive hashes, counts, token usage). Both are built from the same values, so they always agree.
+The file opens on an `Overview` sheet with the key numbers for review and ends with a `Metadata` sheet recording everything about the run (tool version and commit, model, timing, archive hashes, counts, token usage). Both are built from the same values, so they always agree. Hidden text in `.dta` padding (step 5) is listed in a separate `Padding` sheet.
 
 Tip: use filtering in Excel to quickly see the columns labelled as PII.
 
