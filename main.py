@@ -121,10 +121,11 @@ def _check_dependencies(provider=None, model=None):
         logger.error("Unknown LLM_PROVIDER '%s' — expected ollama, anthropic, or openai", provider)
         sys.exit(1)
 
-logging.getLogger("anthropic").setLevel(logging.WARNING)
-logging.getLogger("httpx").setLevel(logging.WARNING)
-logging.getLogger("urllib3").setLevel(logging.WARNING)
-logging.getLogger("requests").setLevel(logging.WARNING)
+# HTTP client libraries log every request at INFO ("HTTP Request: POST ... 200 OK"),
+# one line per LLM call. Recent openai/anthropic packages use the httpx2/httpcore2
+# fork, which logs under its own names.
+for _name in ("anthropic", "openai", "httpx", "httpcore", "httpx2", "httpcore2", "urllib3", "requests"):
+    logging.getLogger(_name).setLevel(logging.WARNING)
 
 issue_collector = IssueCollector()
 logging.getLogger().addHandler(issue_collector)

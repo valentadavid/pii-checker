@@ -206,3 +206,11 @@ def test_llm_usage_accumulates_and_resets():
     assert u == {'llm_calls': 2, 'llm_prompt_tokens': 30, 'llm_completion_tokens': 6, 'llm_time_s': 2.0}
     llm_client.reset_usage()
     assert llm_client.get_usage()['llm_calls'] == 0
+
+
+def test_http_client_request_logs_are_silenced():
+    # one "HTTP Request: ... 200 OK" INFO line per LLM call floods the pipeline log
+    import logging
+    import main  # noqa: F401  (sets the levels at import)
+    for name in ("httpx", "httpx2", "httpcore2", "openai"):
+        assert not logging.getLogger(name).isEnabledFor(logging.INFO), name
