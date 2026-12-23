@@ -90,6 +90,8 @@ Copy `config.env.example` to `config.env` in the project root and adjust it to r
 - `LLM_PROVIDER` — `ollama`, `anthropic`, or `openai`
 - `LLM_MODEL` — the exact model tag, e.g. an Ollama model name you've pulled
 - `OLLAMA_ENDPOINTS` — comma-separated Ollama endpoint(s); defaults to the local instance
+- `OPENAI_BASE_URL` — with `LLM_PROVIDER=openai`, the `/v1` address of an OpenAI-compatible server such as llama.cpp (e.g. `http://localhost:11434/v1`); `OPENAI_API_KEY` must then be set to something, even if the server ignores it
+- `LLM_THINK` — whether the model "thinks" (reasons) before answering: `false` (the default) or `true`; empty leaves it to the server. In a small test (one package, 21 columns), thinking made runs 3–4 times slower and changed no direct-PII flag, though some borderline flags (internal ID, possible indirect) differed. Off is also how the Ollama provider has run by default. It replaces `OLLAMA_THINK`, which still works. For an OpenAI-compatible server it is sent as `chat_template_kwargs.enable_thinking` (honoured by llama.cpp); with OpenAI's own API (no `OPENAI_BASE_URL`) nothing is sent unless `LLM_THINK` is set
 - Ollama is reached over plain HTTP, so don't point it at a remote endpoint over an untrusted network
 - Do not use Anthropic or OpenAI for any data that might contain PII, only recommended for testing or benchmarking on synthetic data
 

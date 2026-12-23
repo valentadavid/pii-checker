@@ -61,7 +61,7 @@ from unzip_package import unzip_folder, _get_handler
 from find_duplicities import find_duplicities, sha256_file
 from version import __version__
 from clean_package import clean_folder
-from llm_client import DEFAULT_PROVIDER, DEFAULT_MODEL, OLLAMA_ENDPOINTS, reset_usage, get_usage, get_ollama_model_memory
+from llm_client import DEFAULT_PROVIDER, DEFAULT_MODEL, OLLAMA_ENDPOINTS, reset_usage, get_usage, get_ollama_model_memory, think_setting
 import platform
 
 
@@ -87,7 +87,7 @@ def _check_dependencies(provider=None, model=None):
     what's actually invoked gives false confidence."""
     from llm_client import (
         check_ollama_reachable, check_model_available, check_model_works,
-        check_anthropic_ready, check_openai_ready, OLLAMA_ENDPOINTS,
+        check_anthropic_ready, check_openai_ready, check_openai_works, OLLAMA_ENDPOINTS,
     )
     provider = provider or DEFAULT_PROVIDER
     model = model or DEFAULT_MODEL
@@ -115,7 +115,10 @@ def _check_dependencies(provider=None, model=None):
     elif provider == 'openai':
         if not check_openai_ready():
             sys.exit(1)
-        logger.info("OpenAI provider ready (model '%s')", model)
+        if not check_openai_works(model):
+            logger.error("Model '%s' failed a test call — check OPENAI_BASE_URL, LLM_MODEL and LLM_THINK", model)
+            sys.exit(1)
+        logger.info("OpenAI provider ready (model '%s', verified working)", model)
 
     else:
         logger.error("Unknown LLM_PROVIDER '%s' — expected ollama, anthropic, or openai", provider)
@@ -318,6 +321,7 @@ def run_package(folder_path, output_path, central_output_path=None, temp_base=No
         'provider'       : provider,
         'model'          : model,
         'ollama_endpoint': OLLAMA_ENDPOINTS[0] if provider == 'ollama' and OLLAMA_ENDPOINTS else '',
+        'llm_think'      : {True: 'on', False: 'off', None: 'server default'}[think_setting(provider)],
         'started'        : started_at.strftime('%Y-%m-%d %H:%M:%S'),
         'ended'          : '',
         'duration_s'     : '',

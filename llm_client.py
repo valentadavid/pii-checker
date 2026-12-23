@@ -66,17 +66,50 @@ OLLAMA_ENDPOINTS = [
 OLLAMA_API_KEY = os.environ.get('OLLAMA_API_KEY', '')
 OLLAMA_DEBUG = os.environ.get('OLLAMA_DEBUG', 'false').strip().lower() == 'true'
 
-# OLLAMA_THINK controls Ollama's "think" request field: 'true'/'false' send that
-# value explicitly (unset defaults to 'false', matching config.env.example); empty
-# (OLLAMA_THINK = None) omits the field entirely, so the model does whatever it
-# does by default.
-_THINK_RAW = os.environ.get('OLLAMA_THINK', 'false').strip().lower()
-if _THINK_RAW in ('true', '1', 'yes'):
-    OLLAMA_THINK = True
-elif _THINK_RAW in ('false', '0', 'no'):
-    OLLAMA_THINK = False
-else:
-    OLLAMA_THINK = None
+def _parse_think(raw: str):
+    """'true'/'1'/'yes' -> True, 'false'/'0'/'no' -> False, anything else (e.g. empty) -> None."""
+    raw = raw.strip().lower()
+    if raw in ('true', '1', 'yes'):
+        return True
+    if raw in ('false', '0', 'no'):
+        return False
+    return None
+
+
+# Whether the model should "think" (reason before answering). Thinking makes each
+# call several times slower. In a small test (one package, 21 columns) it changed no
+# direct-PII flag, though some borderline flags (internal ID, possible indirect) differed.
+#
+# LLM_THINK applies to every provider that supports it: 'true'/'false' send that
+# value, empty sends nothing (the server or model default decides). Unset, thinking
+# is OFF, except as noted:
+#   - ollama : the "think" request field. If LLM_THINK is unset, the older
+#              OLLAMA_THINK is used, which also defaults to 'false'.
+#   - openai : chat_template_kwargs.enable_thinking, which llama.cpp and other
+#              OpenAI-compatible servers pass to the model's chat template. If
+#              LLM_THINK is unset and OPENAI_BASE_URL is not set either (OpenAI's own
+#              API, which may reject the field), nothing is sent.
+#   - anthropic: not used.
+_LLM_THINK_SET = 'LLM_THINK' in os.environ
+LLM_THINK = _parse_think(os.environ.get('LLM_THINK', 'false'))
+OLLAMA_THINK = LLM_THINK if _LLM_THINK_SET else _parse_think(os.environ.get('OLLAMA_THINK', 'false'))
+OPENAI_THINK = LLM_THINK if (_LLM_THINK_SET or os.environ.get('OPENAI_BASE_URL')) else None
+
+
+def think_setting(provider: str):
+    """The thinking value sent to the given provider: True, False, or None (nothing sent)."""
+    if provider == 'ollama':
+        return OLLAMA_THINK
+    if provider == 'openai':
+        return OPENAI_THINK
+    return None
+
+
+def _openai_think_kwargs() -> dict:
+    """Extra arguments for chat.completions.create() that carry the thinking setting."""
+    if OPENAI_THINK is None:
+        return {}
+    return {'extra_body': {'chat_template_kwargs': {'enable_thinking': OPENAI_THINK}}}
 
 DEFAULT_PROVIDER = os.environ.get('LLM_PROVIDER', 'ollama')
 DEFAULT_MODEL = os.environ.get('LLM_MODEL', 'gemma4:e4b')
@@ -230,6 +263,30 @@ def check_openai_ready() -> bool:
     return True
 
 
+def check_openai_works(model: str = DEFAULT_MODEL, timeout: int = 120) -> bool:
+    """Sends a minimal prompt through the OpenAI-compatible endpoint, with the same
+    thinking setting as the real calls, so a wrong model id or base URL, or a server
+    that rejects the thinking field, is caught before any data is read."""
+    import openai
+
+    try:
+        response = openai.OpenAI(timeout=timeout).chat.completions.create(
+            model=model,
+            messages=[{"role": "user", "content": "Reply with just: OK"}],
+            **_openai_think_kwargs(),
+        )
+        content = response.choices[0].message.content or ''
+    except Exception as e:  # the openai package raises many error types
+        logger.error("Model '%s' failed a test call at %s: %s", model,
+                     os.environ.get('OPENAI_BASE_URL', 'the OpenAI API'), e)
+        return False
+
+    if not content.strip():
+        logger.error("Model '%s' returned an empty response to a test call", model)
+        return False
+    return True
+
+
 # --- Usage accounting: tokens and model time across all calls since reset_usage() ---
 _usage = {'llm_calls': 0, 'llm_prompt_tokens': 0, 'llm_completion_tokens': 0, 'llm_time_s': 0.0}
 
@@ -333,7 +390,8 @@ def _call_openai(prompt: str, model: str) -> str:
 
     response = client.chat.completions.create(
         model=model,
-        messages=[{"role": "user", "content": prompt}]
+        messages=[{"role": "user", "content": prompt}],
+        **_openai_think_kwargs(),
     )
 
     usage = getattr(response, 'usage', None)

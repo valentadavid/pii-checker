@@ -5,6 +5,7 @@
 
 import builtins
 import os
+import pytest
 
 from llm_client import save_model_to_config
 from interface import _parse_model_choice
@@ -214,3 +215,75 @@ def test_http_client_request_logs_are_silenced():
     import main  # noqa: F401  (sets the levels at import)
     for name in ("httpx", "httpx2", "httpcore2", "openai"):
         assert not logging.getLogger(name).isEnabledFor(logging.INFO), name
+
+
+@pytest.fixture(autouse=False)
+def _restore_llm_client():
+    yield
+    import importlib
+    import llm_client
+    importlib.reload(llm_client)   # back to the real environment for later tests
+
+
+def _reload_llm_client(monkeypatch, **env):
+    """Re-imports llm_client with exactly these thinking-related variables set,
+    ignoring any local config.env."""
+    import importlib
+    import llm_client
+    for key in ('LLM_THINK', 'OLLAMA_THINK', 'OPENAI_BASE_URL'):
+        monkeypatch.delenv(key, raising=False)
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    real_exists = os.path.exists
+    monkeypatch.setattr(os.path, 'exists',
+                        lambda p: False if str(p).endswith('config.env') else real_exists(p))
+    module = importlib.reload(llm_client)
+    monkeypatch.setattr(os.path, 'exists', real_exists)
+    return module
+
+
+def test_think_defaults_off(_restore_llm_client, monkeypatch):
+    lc = _reload_llm_client(monkeypatch, OPENAI_BASE_URL='http://localhost:11434/v1')
+    assert lc.think_setting('ollama') is False
+    assert lc.think_setting('openai') is False
+    assert lc._openai_think_kwargs() == {
+        'extra_body': {'chat_template_kwargs': {'enable_thinking': False}}}
+
+
+def test_think_not_sent_to_openai_own_api_unless_set(_restore_llm_client, monkeypatch):
+    lc = _reload_llm_client(monkeypatch)
+    assert lc.think_setting('openai') is None
+    assert lc._openai_think_kwargs() == {}
+    lc = _reload_llm_client(monkeypatch, LLM_THINK='true')
+    assert lc._openai_think_kwargs()['extra_body']['chat_template_kwargs']['enable_thinking'] is True
+
+
+def test_llm_think_overrides_ollama_think(_restore_llm_client, monkeypatch):
+    lc = _reload_llm_client(monkeypatch, OLLAMA_THINK='false', LLM_THINK='true')
+    assert lc.think_setting('ollama') is True
+    lc = _reload_llm_client(monkeypatch, OLLAMA_THINK='true')
+    assert lc.think_setting('ollama') is True          # legacy setting still honoured
+    lc = _reload_llm_client(monkeypatch, LLM_THINK='', OPENAI_BASE_URL='http://x/v1')
+    assert lc.think_setting('openai') is None           # empty: leave it to the server
+    assert lc.think_setting('ollama') is None
+
+
+def test_call_openai_sends_think_setting(_restore_llm_client, monkeypatch):
+    import sys, types
+    lc = _reload_llm_client(monkeypatch, OPENAI_BASE_URL='http://x/v1', LLM_THINK='true')
+    seen = {}
+
+    class _Completions:
+        def create(self, **kwargs):
+            seen.update(kwargs)
+            msg = types.SimpleNamespace(content='{"evaluation": "not_pii"}')
+            return types.SimpleNamespace(choices=[types.SimpleNamespace(message=msg)], usage=None)
+
+    class _Client:
+        def __init__(self, *a, **k):
+            self.chat = types.SimpleNamespace(completions=_Completions())
+
+    monkeypatch.setitem(sys.modules, 'openai', types.SimpleNamespace(OpenAI=_Client))
+    assert 'not_pii' in lc._call_openai('prompt', 'm')
+    assert seen['extra_body'] == {'chat_template_kwargs': {'enable_thinking': True}}
+    assert lc.check_openai_works('m')
