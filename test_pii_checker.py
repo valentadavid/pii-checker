@@ -357,6 +357,33 @@ def test_prompt_and_saved_tabulation_use_the_same_sample(monkeypatch):
     assert seen['prompt'].endswith(result['tabulation'])
 
 
+def test_long_file_steps_report_start_and_end(tmp_path, monkeypatch, caplog):
+    import re
+    import main
+    monkeypatch.setattr(main, 'LOG_LOAD_MIN_BYTES', 0)
+    lines = _run_small_package(tmp_path, monkeypatch, caplog)
+    order = [next(i for i, l in enumerate(lines) if f'{word}: a.csv' in l)
+             for word in ('Loading', 'Loaded', 'Inspecting', 'Inspected', 'Processing')]
+    assert order == sorted(order)
+    ts = r'\d{4}-\d\d-\d\d \d\d:\d\d:\d\d '
+    assert any(re.match(ts + r'Loaded: a\.csv — 200 rows × 2 columns in .* s$', l) for l in lines)
+    assert any(re.match(ts + r'Inspected: a\.csv — \d+ of 2 columns are candidates, in .* s$', l)
+               for l in lines)
+
+
+def test_small_file_steps_stay_quiet(tmp_path, monkeypatch, caplog):
+    lines = _run_small_package(tmp_path, monkeypatch, caplog)
+    assert not any(w in l for l in lines for w in ('Loading:', 'Loaded:', 'Inspecting:', 'Inspected:'))
+
+
+def test_no_progress_hides_file_step_lines(tmp_path, monkeypatch, caplog):
+    import main
+    monkeypatch.setattr(main, 'LOG_LOAD_MIN_BYTES', 0)
+    monkeypatch.setattr(main, 'LOG_INSPECT_MIN_CELLS', 0)
+    lines = _run_small_package(tmp_path, monkeypatch, caplog, show_progress=False)
+    assert not any(w in l for l in lines for w in ('Loading:', 'Loaded:', 'Inspecting:', 'Inspected:'))
+
+
 def test_large_dta_read_in_parallel_matches_single_process(tmp_path, monkeypatch):
     import pandas as pd
     import pyreadstat

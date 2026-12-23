@@ -298,6 +298,17 @@ def _fmt_duration(seconds):
     return f"{seconds:.1f} s"
 
 
+# Loading and inspecting (GPS pairs, candidate filter) a file log nothing until they end,
+# which for a large file can take many minutes. Above these sizes, their start and end
+# are reported, so a long silence in the log is explained.
+LOG_LOAD_MIN_BYTES = 10 * 1024 * 1024
+LOG_INSPECT_MIN_CELLS = 5_000_000
+
+
+def _fmt_size(n_bytes):
+    return f"{n_bytes / 1024 / 1024:.0f} MB" if n_bytes >= 1024 * 1024 else f"{n_bytes / 1024:.0f} KB"
+
+
 def _speed_lines(rel_path, n_file, file_secs, n_total, total_secs):
     """After a file: how long its columns took, and the package's running average
     (two short lines rather than one long one)."""
@@ -324,7 +335,9 @@ def run_package(folder_path, output_path, central_output_path=None, temp_base=No
                    values (pii_checker_results-nodetails.xlsx).
     show_progress: if True (the default), "Processing" lines start with a timestamp, and
                    after each file a line gives its columns, time and seconds per column,
-                   with the running total for the package.
+                   with the running total for the package. Loading a file of
+                   LOG_LOAD_MIN_BYTES or more, and inspecting a sheet of
+                   LOG_INSPECT_MIN_CELLS or more, are reported when they start and end.
     Returns a summary dict with counts.
     """
 
@@ -455,15 +468,37 @@ def run_package(folder_path, output_path, central_output_path=None, temp_base=No
             n_checked_file = 0
 
             rel_path = os.path.relpath(file_path, temp_dir)
+            try:
+                file_bytes = os.path.getsize(file_path)
+            except OSError:
+                file_bytes = 0
+            report_load = show_progress and file_bytes >= LOG_LOAD_MIN_BYTES
+            if report_load:
+                logger.info("%sLoading: %s (%s)", _stamp(True), rel_path, _fmt_size(file_bytes))
             loaded = load_data(file_path)
 
             if not loaded or isinstance(loaded, str):
+                if report_load:
+                    logger.info("%sNot loaded: %s — %s", _stamp(True), rel_path,
+                                _fmt_duration(time.monotonic() - file_start))
                 continue
+            if report_load:
+                n_cols = sum(len(item[2].columns) for item in loaded)
+                n_rows = sum(item[4] for item in loaded)
+                logger.info("%sLoaded: %s — %d rows × %d columns in %s", _stamp(True), rel_path,
+                            n_rows, n_cols, _fmt_duration(time.monotonic() - file_start))
 
             n_data_files += 1
             file_results = []
 
             for fp, sheet_name, df, labels, nrows in loaded:
+                where = f"{rel_path} [{sheet_name}]" if sheet_name else rel_path
+                inspect_start = time.monotonic()
+                report_inspect = show_progress and (report_load or
+                                                    df.size >= LOG_INSPECT_MIN_CELLS)
+                if report_inspect:
+                    logger.info("%sInspecting: %s — %d columns (GPS pairs, candidate filter)",
+                                _stamp(True), where, len(df.columns))
 
                 try:
                     gps_candidates = find_gps_candidates(df)
@@ -496,6 +531,10 @@ def run_package(folder_path, output_path, central_output_path=None, temp_base=No
 
                 n_candidates = len(candidates)
                 n_columns_candidate += n_candidates
+                if report_inspect:
+                    logger.info("%sInspected: %s — %d of %d columns are candidates, in %s",
+                                _stamp(True), where, n_candidates, len(df.columns),
+                                _fmt_duration(time.monotonic() - inspect_start))
                 if n_candidates == 0:
                     continue
 
