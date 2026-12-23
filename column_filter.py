@@ -62,7 +62,9 @@ _FORCE_INCLUDE_PATTERNS = re.compile(
 
 def _max_decimals(non_null: pd.Series) -> int:
     """Largest number of significant decimal places among the values."""
-    return non_null.apply(
+    # Count on the distinct values only: the per-value str() is slow, and wide files
+    # (e.g. randomization-inference permutations) have millions of repeated values.
+    return pd.Series(non_null.unique()).apply(
         lambda x: len(str(x).split('.')[-1].rstrip('0')) if '.' in str(x) else 0
     ).max()
 

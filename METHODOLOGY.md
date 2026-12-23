@@ -41,7 +41,7 @@ Filtered-in columns aren't sent to the LLM as raw values — a value tabulation 
 
 **4. LLM evaluation**
 
-The tabulation of data, along with column name, label, data type, and row count, is sent to the configured LLM in a single fixed prompt, asking for a JSON response with `reasoning` and `evaluation`. Possible `evaluation` values:
+The tabulation of data, along with column name, label, data type, and row count, is sent to the configured LLM in a single fixed prompt, asking for a JSON response with `reasoning` and `evaluation`. The fixed instructions come first and the column's details last, so a server that caches prompt prefixes (llama.cpp does by default) processes the instructions only once; the tabulation lists each value as `value | count (share)`, without padding. Possible `evaluation` values:
 
 - **direct_pii** — directly identifies individuals (names, emails, phone numbers, precise locations/coordinates, IP addresses)
 - **internal_id** — unique internal identifier (respondent ID, household ID, etc.)

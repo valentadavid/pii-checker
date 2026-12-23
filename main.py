@@ -61,7 +61,7 @@ from unzip_package import unzip_folder, _get_handler
 from find_duplicities import find_duplicities, sha256_file
 from version import __version__
 from clean_package import clean_folder
-from llm_client import DEFAULT_PROVIDER, DEFAULT_MODEL, OLLAMA_ENDPOINTS, reset_usage, get_usage, get_ollama_model_memory
+from llm_client import DEFAULT_PROVIDER, DEFAULT_MODEL, OLLAMA_ENDPOINTS, reset_usage, get_usage, get_ollama_model_memory, think_setting
 import platform
 
 
@@ -87,7 +87,7 @@ def _check_dependencies(provider=None, model=None):
     what's actually invoked gives false confidence."""
     from llm_client import (
         check_ollama_reachable, check_model_available, check_model_works,
-        check_anthropic_ready, check_openai_ready, OLLAMA_ENDPOINTS,
+        check_anthropic_ready, check_openai_ready, check_openai_works, OLLAMA_ENDPOINTS,
     )
     provider = provider or DEFAULT_PROVIDER
     model = model or DEFAULT_MODEL
@@ -115,16 +115,20 @@ def _check_dependencies(provider=None, model=None):
     elif provider == 'openai':
         if not check_openai_ready():
             sys.exit(1)
-        logger.info("OpenAI provider ready (model '%s')", model)
+        if not check_openai_works(model):
+            logger.error("Model '%s' failed a test call — check OPENAI_BASE_URL, LLM_MODEL and LLM_THINK", model)
+            sys.exit(1)
+        logger.info("OpenAI provider ready (model '%s', verified working)", model)
 
     else:
         logger.error("Unknown LLM_PROVIDER '%s' — expected ollama, anthropic, or openai", provider)
         sys.exit(1)
 
-logging.getLogger("anthropic").setLevel(logging.WARNING)
-logging.getLogger("httpx").setLevel(logging.WARNING)
-logging.getLogger("urllib3").setLevel(logging.WARNING)
-logging.getLogger("requests").setLevel(logging.WARNING)
+# HTTP client libraries log every request at INFO ("HTTP Request: POST ... 200 OK"),
+# one line per LLM call. Recent openai/anthropic packages use the httpx2/httpcore2
+# fork, which logs under its own names.
+for _name in ("anthropic", "openai", "httpx", "httpcore", "httpx2", "httpcore2", "urllib3", "requests"):
+    logging.getLogger(_name).setLevel(logging.WARNING)
 
 issue_collector = IssueCollector()
 logging.getLogger().addHandler(issue_collector)
@@ -242,7 +246,27 @@ def _build_overview(metadata) -> pd.DataFrame:
     return pd.DataFrame(rows)
 
 
-def save_results(results, issues, output_path, metadata=None):
+# columns of the Results sheet holding values observed in the data
+_DETAIL_COLUMNS = ['tabulation']
+
+
+def nodetails_path(output_path):
+    """pii_checker_results.xlsx -> pii_checker_results-nodetails.xlsx"""
+    stem, ext = os.path.splitext(output_path)
+    return f"{stem}-nodetails{ext}"
+
+
+def save_results(results, issues, output_path, metadata=None, strip_details=False):
+    """Writes the results workbook. With strip_details, also writes a copy
+    without the observed data values (see nodetails_path) that can be shared
+    where the data themselves must not go."""
+    _write_results(results, issues, output_path, metadata)
+    if strip_details:
+        stripped = [{k: v for k, v in r.items() if k not in _DETAIL_COLUMNS} for r in results]
+        _write_results(stripped, issues, nodetails_path(output_path), metadata)
+
+
+def _write_results(results, issues, output_path, metadata):
     with pd.ExcelWriter(output_path, engine='openpyxl') as writer:
         if metadata:
             _build_overview(metadata).to_excel(writer, sheet_name='Overview', index=False)
@@ -259,8 +283,46 @@ def save_results(results, issues, output_path, metadata=None):
     logger.info("Results saved to %s", output_path)
 
 
+def _stamp(show_progress):
+    """Timestamp prefix for progress lines, or '' when progress output is off."""
+    return datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S ') if show_progress else ''
+
+
+def _fmt_duration(seconds):
+    """1 h 02 min / 3 min 05 s / 12.3 s"""
+    seconds = max(0.0, seconds)
+    if seconds >= 3600:
+        return f"{int(seconds // 3600)} h {int(seconds % 3600 // 60):02d} min"
+    if seconds >= 60:
+        return f"{int(seconds // 60)} min {int(seconds % 60):02d} s"
+    return f"{seconds:.1f} s"
+
+
+# Loading and inspecting (GPS pairs, candidate filter) a file log nothing until they end,
+# which for a large file can take many minutes. Above these sizes, their start and end
+# are reported, so a long silence in the log is explained.
+LOG_LOAD_MIN_BYTES = 10 * 1024 * 1024
+LOG_INSPECT_MIN_CELLS = 5_000_000
+
+
+def _fmt_size(n_bytes):
+    return f"{n_bytes / 1024 / 1024:.0f} MB" if n_bytes >= 1024 * 1024 else f"{n_bytes / 1024:.0f} KB"
+
+
+def _speed_lines(rel_path, n_file, file_secs, n_total, total_secs):
+    """After a file: how long its columns took, and the package's running average
+    (two short lines rather than one long one)."""
+    def _cols(n):
+        return f"{n} column{'s' if n != 1 else ''}"
+    return (f"Finished: {rel_path} — {_cols(n_file)} in {_fmt_duration(file_secs)} "
+            f"({file_secs / n_file:.1f} s per column)",
+            f"Package so far: {_cols(n_total)} in {_fmt_duration(total_secs)} "
+            f"({total_secs / n_total:.1f} s per column)")
+
+
 def run_package(folder_path, output_path, central_output_path=None, temp_base=None,
-                provider=DEFAULT_PROVIDER, model=DEFAULT_MODEL, tracker=None, track_throughput=False):
+                provider=DEFAULT_PROVIDER, model=DEFAULT_MODEL, tracker=None, track_throughput=False,
+                strip_details=False, show_progress=True):
     """
     Processes a single package folder without modifying it.
     Archives are extracted directly into a temp dir; non-archive files are copied there.
@@ -269,6 +331,13 @@ def run_package(folder_path, output_path, central_output_path=None, temp_base=No
                        Excel file next to output_path. Off by default.
     tracker: optional ThroughputTracker to log columns/minute into (used by run_folder to
              share one tracker across packages); overrides track_throughput.
+    strip_details: if True, every save also writes a copy without the observed
+                   values (pii_checker_results-nodetails.xlsx).
+    show_progress: if True (the default), "Processing" lines start with a timestamp, and
+                   after each file a line gives its columns, time and seconds per column,
+                   with the running total for the package. Loading a file of
+                   LOG_LOAD_MIN_BYTES or more, and inspecting a sheet of
+                   LOG_INSPECT_MIN_CELLS or more, are reported when they start and end.
     Returns a summary dict with counts.
     """
 
@@ -294,6 +363,7 @@ def run_package(folder_path, output_path, central_output_path=None, temp_base=No
         'provider'       : provider,
         'model'          : model,
         'ollama_endpoint': OLLAMA_ENDPOINTS[0] if provider == 'ollama' and OLLAMA_ENDPOINTS else '',
+        'llm_think'      : {True: 'on', False: 'off', None: 'server default'}[think_setting(provider)],
         'started'        : started_at.strftime('%Y-%m-%d %H:%M:%S'),
         'ended'          : '',
         'duration_s'     : '',
@@ -389,20 +459,46 @@ def run_package(folder_path, output_path, central_output_path=None, temp_base=No
         n_data_files = 0
 
         # --- Step 7: first pass — process primaries ---
+        checking_secs = 0.0   # time spent checking columns, for the progress lines
+        n_checked_so_far = 0
         for file_path in files:
             if dup_lookup.get(file_path) != file_path:
                 continue
+            file_start = time.monotonic()
+            n_checked_file = 0
 
             rel_path = os.path.relpath(file_path, temp_dir)
+            try:
+                file_bytes = os.path.getsize(file_path)
+            except OSError:
+                file_bytes = 0
+            report_load = show_progress and file_bytes >= LOG_LOAD_MIN_BYTES
+            if report_load:
+                logger.info("%sLoading: %s (%s)", _stamp(True), rel_path, _fmt_size(file_bytes))
             loaded = load_data(file_path)
 
             if not loaded or isinstance(loaded, str):
+                if report_load:
+                    logger.info("%sNot loaded: %s — %s", _stamp(True), rel_path,
+                                _fmt_duration(time.monotonic() - file_start))
                 continue
+            if report_load:
+                n_cols = sum(len(item[2].columns) for item in loaded)
+                n_rows = sum(item[4] for item in loaded)
+                logger.info("%sLoaded: %s — %d rows × %d columns in %s", _stamp(True), rel_path,
+                            n_rows, n_cols, _fmt_duration(time.monotonic() - file_start))
 
             n_data_files += 1
             file_results = []
 
             for fp, sheet_name, df, labels, nrows in loaded:
+                where = f"{rel_path} [{sheet_name}]" if sheet_name else rel_path
+                inspect_start = time.monotonic()
+                report_inspect = show_progress and (report_load or
+                                                    df.size >= LOG_INSPECT_MIN_CELLS)
+                if report_inspect:
+                    logger.info("%sInspecting: %s — %d columns (GPS pairs, candidate filter)",
+                                _stamp(True), where, len(df.columns))
 
                 try:
                     gps_candidates = find_gps_candidates(df)
@@ -435,15 +531,21 @@ def run_package(folder_path, output_path, central_output_path=None, temp_base=No
 
                 n_candidates = len(candidates)
                 n_columns_candidate += n_candidates
+                if report_inspect:
+                    logger.info("%sInspected: %s — %d of %d columns are candidates, in %s",
+                                _stamp(True), where, n_candidates, len(df.columns),
+                                _fmt_duration(time.monotonic() - inspect_start))
                 if n_candidates == 0:
                     continue
 
-                logger.info("Processing: %s — 0/%d candidate columns", rel_path, n_candidates)
+                logger.info("%sProcessing: %s — 0/%d candidate columns",
+                            _stamp(show_progress), rel_path, n_candidates)
 
                 for i, (col, label, filter_reason, is_gps) in enumerate(candidates):
                     try:
                         if i > 0 and i % 10 == 0:
-                            logger.info("Processing: %s — %d/%d", rel_path, i, n_candidates)
+                            logger.info("%sProcessing: %s — %d/%d",
+                                        _stamp(show_progress), rel_path, i, n_candidates)
 
                         evaluation = check_column(df[col], col, label, nrows,
                                                   file_name=os.path.basename(file_path),
@@ -474,14 +576,24 @@ def run_package(folder_path, output_path, central_output_path=None, temp_base=No
                         file_results.append(err_row)
                         results.append(err_row)
                     finally:
+                        n_checked_file += 1
                         if tracker:
                             tracker.record()
 
             primary_results[file_path] = file_results
 
+            if show_progress and n_checked_file:
+                file_secs = time.monotonic() - file_start
+                checking_secs += file_secs
+                n_checked_so_far += n_checked_file
+                for line in _speed_lines(rel_path, n_checked_file, file_secs,
+                                         n_checked_so_far, checking_secs):
+                    logger.info("%s%s", _stamp(True), line)
+
             if results:
                 _update_metadata(files, n_data_files, n_duplicates, results)
-                save_results(results, issue_collector.issues, output_path, metadata=metadata)
+                save_results(results, issue_collector.issues, output_path, metadata=metadata,
+                             strip_details=strip_details)
 
         # --- Step 8: second pass — copy results for duplicates ---
         for file_path in files:
@@ -502,9 +614,11 @@ def run_package(folder_path, output_path, central_output_path=None, temp_base=No
 
         # --- Step 9: final save ---
         _finalize_metadata(files, n_data_files, n_duplicates, results)
-        save_results(results, issue_collector.issues, output_path, metadata=metadata)
+        save_results(results, issue_collector.issues, output_path, metadata=metadata,
+                     strip_details=strip_details)
         if central_output_path:
-            save_results(results, issue_collector.issues, central_output_path, metadata=metadata)
+            save_results(results, issue_collector.issues, central_output_path, metadata=metadata,
+                         strip_details=strip_details)
 
         # --- build summary ---
         counts = _count_results(results, issue_collector.issues)
@@ -619,7 +733,7 @@ _OVERVIEW_COLUMNS = ['package_path', 'status', 'notes'] + _OVERVIEW_SUMMARY_COLU
 
 
 def run_folder(folder_path, provider=DEFAULT_PROVIDER, model=DEFAULT_MODEL,
-                track_throughput=False):
+                track_throughput=False, strip_details=False, show_progress=True):
     """
     Discovers all package subfolders in folder_path, processes any row
     currently 'pending' (including one just reset from 'running'), and
@@ -714,7 +828,8 @@ def run_folder(folder_path, provider=DEFAULT_PROVIDER, model=DEFAULT_MODEL,
         logger.info("[%d/%d] Starting package: %s", i, n_pending_total, name)
         try:
             summary = run_package(package_path, output_path, temp_base=temp_base,
-                                  provider=provider, model=model, tracker=tracker)
+                                  provider=provider, model=model, tracker=tracker,
+                                  strip_details=strip_details, show_progress=show_progress)
 
             if summary:
                 for key, val in summary.items():

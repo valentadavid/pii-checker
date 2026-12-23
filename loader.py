@@ -40,6 +40,29 @@ def _pyreadstat_labels(df, meta):
     return {col: label if label else col
             for col, label in zip(meta.column_names, meta.column_labels)}
 
+# Stata files at least this large are read with several processes (pyreadstat splits the
+# rows between them); below it, starting the processes costs more than it saves.
+DTA_MULTIPROCESS_MIN_BYTES = 50 * 1024 * 1024
+DTA_MAX_PROCESSES = 4
+
+def _is_encoding_error(e_str):
+    return ('codec can' in e_str or 'decode' in e_str or 'character set' in e_str
+            or 'convert string' in e_str)
+
+def _read_dta(file_path, row_limit, encoding):
+    """pyreadstat.read_dta, using several processes for large files when all rows are read."""
+    kwargs = dict(apply_value_formats=True, encoding=encoding)
+    n_processes = min(DTA_MAX_PROCESSES, os.cpu_count() or 1)
+    if row_limit == 0 and n_processes > 1 and os.path.getsize(file_path) >= DTA_MULTIPROCESS_MIN_BYTES:
+        try:
+            return pyreadstat.read_file_multiprocessing(pyreadstat.read_dta, file_path,
+                                                        num_processes=n_processes, **kwargs)
+        except Exception as e:
+            if _is_encoding_error(str(e)):
+                raise
+            logger.info("Parallel read failed for %s (%s) — reading in one process", file_path, e)
+    return pyreadstat.read_dta(file_path, row_limit=row_limit, **kwargs)
+
 # Function that reads data files in a way depending on the file format
 # Returns a list of tuples: (file_path, sheet_name, df, labels, nrows)
 #   file_path  - full path to the file
@@ -173,8 +196,7 @@ def load_data(file_path, max_rows=None):
             # --- try pyreadstat first (preserves labels) ---
             for enc in ['utf-8', 'latin-1', 'cp1252', 'cp1250', 'cp1251', 'cp1256']:
                 try:
-                    df, meta = pyreadstat.read_dta(file_path, apply_value_formats=True,
-                                                   row_limit=max_rows or 0, encoding=enc)
+                    df, meta = _read_dta(file_path, row_limit=max_rows or 0, encoding=enc)
                     break
                 except Exception as e:
                     e_str = str(e)
@@ -183,7 +205,7 @@ def load_data(file_path, max_rows=None):
                         df, meta = pyreadstat.read_dta(file_path, apply_value_formats=True,
                                                        row_limit=10000, encoding=enc)
                         break
-                    elif 'codec can' in e_str or 'decode' in e_str or 'character set' in e_str or 'convert string' in e_str:
+                    elif _is_encoding_error(e_str):
                         continue
                     else:
                         raise
