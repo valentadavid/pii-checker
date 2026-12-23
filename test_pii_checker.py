@@ -355,3 +355,11 @@ def test_prompt_and_saved_tabulation_use_the_same_sample(monkeypatch):
     s = pd.Series([f"value number {i}" for i in range(500)], name='c')  # > MAX_UNIQUE_FULL: random sample
     result = column_checker.check_column(s, 'c', 'c', 500)
     assert seen['prompt'].endswith(result['tabulation'])
+
+
+def test_max_decimals_counts_distinct_values():
+    import pandas as pd
+    import column_filter
+    assert column_filter._max_decimals(pd.Series([1.0, 2.0] * 1000)) == 0
+    assert column_filter._max_decimals(pd.Series([0.5, 12.34567, 0.5, 3.0])) == 5
+    assert column_filter._max_decimals(pd.Series([7.25] * 5000 + [7.123])) == 3
