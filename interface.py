@@ -121,6 +121,9 @@ def main():
     parser.add_argument("--strip-details", action="store_true",
                         help="also save a copy of the results without the observed values, "
                              "with -nodetails appended to the file name")
+    parser.add_argument("--no-progress", dest="show_progress", action="store_false",
+                        help="don't timestamp the 'Processing' lines or log the speed after each file "
+                             "(default: do both)")
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     args = parser.parse_args()
     logger.info("PII Checker %s", __version__)
@@ -144,7 +147,7 @@ def main():
         mode = '2' if args.many else '1'
 
     try:
-        _run(mode, folder, model, strip_details=args.strip_details)
+        _run(mode, folder, model, strip_details=args.strip_details, show_progress=args.show_progress)
     finally:
         # runs after a crash or Ctrl-C too — that is exactly when a model would
         # otherwise be left resident for every other user of the endpoint
@@ -152,7 +155,7 @@ def main():
             unload_ollama_model(model)
 
 
-def _run(mode, folder, model, strip_details=False):
+def _run(mode, folder, model, strip_details=False, show_progress=True):
     if mode == '1':
         packages = [folder]
         for i, package_folder in enumerate(packages, start=1):
@@ -169,6 +172,7 @@ def _run(mode, folder, model, strip_details=False):
                     temp_base=temp_base,
                     model=model,
                     strip_details=strip_details,
+                    show_progress=show_progress,
                 )
             except Exception as e:
                 logger.error("Package failed: %s — %s", name, e, exc_info=True)
@@ -176,7 +180,7 @@ def _run(mode, folder, model, strip_details=False):
                 _rmtree_retrying(temp_base)  # run_package already cleans up its own subdir; this catches any leftovers
             logger.info("[%d/%d] Finished package: %s", i, len(packages), name)
     else:
-        run_folder(folder, model=model, strip_details=strip_details)
+        run_folder(folder, model=model, strip_details=strip_details, show_progress=show_progress)
 
 
 if __name__ == "__main__":

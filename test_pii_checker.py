@@ -287,3 +287,43 @@ def test_call_openai_sends_think_setting(_restore_llm_client, monkeypatch):
     assert 'not_pii' in lc._call_openai('prompt', 'm')
     assert seen['extra_body'] == {'chat_template_kwargs': {'enable_thinking': True}}
     assert lc.check_openai_works('m')
+
+
+def _run_small_package(tmp_path, monkeypatch, caplog, **kwargs):
+    import logging, re
+    import main
+    pkg = tmp_path / 'pkg'
+    pkg.mkdir()
+    (pkg / 'a.csv').write_text('code,city\n' + ''.join(f'{10000 + i},Town{i % 40}\n' for i in range(200)))
+    monkeypatch.setattr(main, 'check_column',
+                        lambda *a, **k: {'evaluation': 'not_pii', 'reasoning': 'r', 'tabulation': ''})
+    (tmp_path / 'tmp').mkdir()
+    with caplog.at_level(logging.INFO, logger='main'):
+        main.run_package(str(pkg), str(tmp_path / 'out.xlsx'), temp_base=str(tmp_path / 'tmp'), **kwargs)
+    return [r.getMessage() for r in caplog.records if r.name == 'main']
+
+
+def test_progress_lines_have_timestamps_and_speed(tmp_path, monkeypatch, caplog):
+    import re
+    lines = _run_small_package(tmp_path, monkeypatch, caplog)
+    processing = [l for l in lines if 'Processing:' in l]
+    assert processing and all(re.match(r'\d{4}-\d\d-\d\d \d\d:\d\d:\d\d Processing: ', l) for l in processing)
+    finished = [l for l in lines if 'Finished: a.csv' in l]
+    assert len(finished) == 1
+    assert re.search(r'Finished: a\.csv — 2 columns in .* \(.* s per column\)$', finished[0])
+    so_far = [l for l in lines if 'Package so far:' in l]
+    assert len(so_far) == 1
+    assert re.search(r'\d\d:\d\d:\d\d Package so far: 2 columns in .* s per column\)$', so_far[0])
+
+
+def test_no_progress_keeps_plain_lines(tmp_path, monkeypatch, caplog):
+    lines = _run_small_package(tmp_path, monkeypatch, caplog, show_progress=False)
+    assert any(l.startswith('Processing: a.csv') for l in lines)
+    assert not any('Finished: ' in l or 'Package so far' in l for l in lines)
+
+
+def test_fmt_duration():
+    from main import _fmt_duration
+    assert _fmt_duration(12.34) == '12.3 s'
+    assert _fmt_duration(185) == '3 min 05 s'
+    assert _fmt_duration(3720) == '1 h 02 min'

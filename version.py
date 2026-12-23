@@ -2,4 +2,4 @@
 # Single source of truth for the software version. Semantic versioning
 # (MAJOR.MINOR.PATCH) — see CLAUDE.md for when to bump which part.
 
-__version__ = "0.6.0"
+__version__ = "0.7.0"

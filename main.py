@@ -283,9 +283,35 @@ def _write_results(results, issues, output_path, metadata):
     logger.info("Results saved to %s", output_path)
 
 
+def _stamp(show_progress):
+    """Timestamp prefix for progress lines, or '' when progress output is off."""
+    return datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S ') if show_progress else ''
+
+
+def _fmt_duration(seconds):
+    """1 h 02 min / 3 min 05 s / 12.3 s"""
+    seconds = max(0.0, seconds)
+    if seconds >= 3600:
+        return f"{int(seconds // 3600)} h {int(seconds % 3600 // 60):02d} min"
+    if seconds >= 60:
+        return f"{int(seconds // 60)} min {int(seconds % 60):02d} s"
+    return f"{seconds:.1f} s"
+
+
+def _speed_lines(rel_path, n_file, file_secs, n_total, total_secs):
+    """After a file: how long its columns took, and the package's running average
+    (two short lines rather than one long one)."""
+    def _cols(n):
+        return f"{n} column{'s' if n != 1 else ''}"
+    return (f"Finished: {rel_path} — {_cols(n_file)} in {_fmt_duration(file_secs)} "
+            f"({file_secs / n_file:.1f} s per column)",
+            f"Package so far: {_cols(n_total)} in {_fmt_duration(total_secs)} "
+            f"({total_secs / n_total:.1f} s per column)")
+
+
 def run_package(folder_path, output_path, central_output_path=None, temp_base=None,
                 provider=DEFAULT_PROVIDER, model=DEFAULT_MODEL, tracker=None, track_throughput=False,
-                strip_details=False):
+                strip_details=False, show_progress=True):
     """
     Processes a single package folder without modifying it.
     Archives are extracted directly into a temp dir; non-archive files are copied there.
@@ -296,6 +322,9 @@ def run_package(folder_path, output_path, central_output_path=None, temp_base=No
              share one tracker across packages); overrides track_throughput.
     strip_details: if True, every save also writes a copy without the observed
                    values (pii_checker_results-nodetails.xlsx).
+    show_progress: if True (the default), "Processing" lines start with a timestamp, and
+                   after each file a line gives its columns, time and seconds per column,
+                   with the running total for the package.
     Returns a summary dict with counts.
     """
 
@@ -417,9 +446,13 @@ def run_package(folder_path, output_path, central_output_path=None, temp_base=No
         n_data_files = 0
 
         # --- Step 7: first pass — process primaries ---
+        checking_secs = 0.0   # time spent checking columns, for the progress lines
+        n_checked_so_far = 0
         for file_path in files:
             if dup_lookup.get(file_path) != file_path:
                 continue
+            file_start = time.monotonic()
+            n_checked_file = 0
 
             rel_path = os.path.relpath(file_path, temp_dir)
             loaded = load_data(file_path)
@@ -466,12 +499,14 @@ def run_package(folder_path, output_path, central_output_path=None, temp_base=No
                 if n_candidates == 0:
                     continue
 
-                logger.info("Processing: %s — 0/%d candidate columns", rel_path, n_candidates)
+                logger.info("%sProcessing: %s — 0/%d candidate columns",
+                            _stamp(show_progress), rel_path, n_candidates)
 
                 for i, (col, label, filter_reason, is_gps) in enumerate(candidates):
                     try:
                         if i > 0 and i % 10 == 0:
-                            logger.info("Processing: %s — %d/%d", rel_path, i, n_candidates)
+                            logger.info("%sProcessing: %s — %d/%d",
+                                        _stamp(show_progress), rel_path, i, n_candidates)
 
                         evaluation = check_column(df[col], col, label, nrows,
                                                   file_name=os.path.basename(file_path),
@@ -502,10 +537,19 @@ def run_package(folder_path, output_path, central_output_path=None, temp_base=No
                         file_results.append(err_row)
                         results.append(err_row)
                     finally:
+                        n_checked_file += 1
                         if tracker:
                             tracker.record()
 
             primary_results[file_path] = file_results
+
+            if show_progress and n_checked_file:
+                file_secs = time.monotonic() - file_start
+                checking_secs += file_secs
+                n_checked_so_far += n_checked_file
+                for line in _speed_lines(rel_path, n_checked_file, file_secs,
+                                         n_checked_so_far, checking_secs):
+                    logger.info("%s%s", _stamp(True), line)
 
             if results:
                 _update_metadata(files, n_data_files, n_duplicates, results)
@@ -650,7 +694,7 @@ _OVERVIEW_COLUMNS = ['package_path', 'status', 'notes'] + _OVERVIEW_SUMMARY_COLU
 
 
 def run_folder(folder_path, provider=DEFAULT_PROVIDER, model=DEFAULT_MODEL,
-                track_throughput=False, strip_details=False):
+                track_throughput=False, strip_details=False, show_progress=True):
     """
     Discovers all package subfolders in folder_path, processes any row
     currently 'pending' (including one just reset from 'running'), and
@@ -746,7 +790,7 @@ def run_folder(folder_path, provider=DEFAULT_PROVIDER, model=DEFAULT_MODEL,
         try:
             summary = run_package(package_path, output_path, temp_base=temp_base,
                                   provider=provider, model=model, tracker=tracker,
-                                  strip_details=strip_details)
+                                  strip_details=strip_details, show_progress=show_progress)
 
             if summary:
                 for key, val in summary.items():
