@@ -4,6 +4,8 @@
 # Run with: python -m pytest -q
 
 import builtins
+import os
+import pytest
 
 from llm_client import save_model_to_config
 from interface import _parse_model_choice
@@ -135,6 +137,30 @@ def test_save_results_writes_metadata_sheet(tmp_path):
     assert overview['Run finished'] == 'not finished (partial results)'  # no 'ended' yet
 
 
+def test_save_results_strip_details_writes_copy_without_values(tmp_path):
+    import pandas as pd
+    from main import save_results, nodetails_path
+    out = tmp_path / "pii_checker_results.xlsx"
+    rows = [{'file': 'a.csv', 'col_name': 'name', 'evaluation': 'direct_pii',
+             'reasoning': 'names', 'tabulation': 'Jane Doe (1)'}]
+    save_results(rows, [], str(out), metadata={'package_name': 'pkg1'}, strip_details=True)
+    assert nodetails_path(str(out)) == str(tmp_path / "pii_checker_results-nodetails.xlsx")
+    full = pd.read_excel(out, sheet_name='Results')
+    stripped = pd.read_excel(nodetails_path(str(out)), sheet_name=None)
+    assert full['tabulation'][0] == 'Jane Doe (1)'
+    assert 'tabulation' not in stripped['Results'].columns
+    assert stripped['Results']['evaluation'][0] == 'direct_pii'
+    assert list(stripped) == ['Overview', 'Results', 'Metadata']
+    assert rows[0]['tabulation'] == 'Jane Doe (1)'  # caller's rows untouched
+
+
+def test_save_results_without_strip_details_writes_one_file(tmp_path):
+    from main import save_results, nodetails_path
+    out = tmp_path / "pii_checker_results.xlsx"
+    save_results([{'file': 'a.csv', 'tabulation': 'x'}], [], str(out))
+    assert out.exists() and not os.path.exists(nodetails_path(str(out)))
+
+
 def test_pattern_checks_accept_integer_column_names():
     import pandas as pd
     from pii_patterns import evaluate_patterns, is_platform_id_candidate
@@ -181,3 +207,192 @@ def test_llm_usage_accumulates_and_resets():
     assert u == {'llm_calls': 2, 'llm_prompt_tokens': 30, 'llm_completion_tokens': 6, 'llm_time_s': 2.0}
     llm_client.reset_usage()
     assert llm_client.get_usage()['llm_calls'] == 0
+
+
+def test_http_client_request_logs_are_silenced():
+    # one "HTTP Request: ... 200 OK" INFO line per LLM call floods the pipeline log
+    import logging
+    import main  # noqa: F401  (sets the levels at import)
+    for name in ("httpx", "httpx2", "httpcore2", "openai"):
+        assert not logging.getLogger(name).isEnabledFor(logging.INFO), name
+
+
+@pytest.fixture(autouse=False)
+def _restore_llm_client():
+    yield
+    import importlib
+    import llm_client
+    importlib.reload(llm_client)   # back to the real environment for later tests
+
+
+def _reload_llm_client(monkeypatch, **env):
+    """Re-imports llm_client with exactly these thinking-related variables set,
+    ignoring any local config.env."""
+    import importlib
+    import llm_client
+    for key in ('LLM_THINK', 'OLLAMA_THINK', 'OPENAI_BASE_URL'):
+        monkeypatch.delenv(key, raising=False)
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    real_exists = os.path.exists
+    monkeypatch.setattr(os.path, 'exists',
+                        lambda p: False if str(p).endswith('config.env') else real_exists(p))
+    module = importlib.reload(llm_client)
+    monkeypatch.setattr(os.path, 'exists', real_exists)
+    return module
+
+
+def test_think_defaults_off(_restore_llm_client, monkeypatch):
+    lc = _reload_llm_client(monkeypatch, OPENAI_BASE_URL='http://localhost:11434/v1')
+    assert lc.think_setting('ollama') is False
+    assert lc.think_setting('openai') is False
+    assert lc._openai_think_kwargs() == {
+        'extra_body': {'chat_template_kwargs': {'enable_thinking': False}}}
+
+
+def test_think_not_sent_to_openai_own_api_unless_set(_restore_llm_client, monkeypatch):
+    lc = _reload_llm_client(monkeypatch)
+    assert lc.think_setting('openai') is None
+    assert lc._openai_think_kwargs() == {}
+    lc = _reload_llm_client(monkeypatch, LLM_THINK='true')
+    assert lc._openai_think_kwargs()['extra_body']['chat_template_kwargs']['enable_thinking'] is True
+
+
+def test_llm_think_overrides_ollama_think(_restore_llm_client, monkeypatch):
+    lc = _reload_llm_client(monkeypatch, OLLAMA_THINK='false', LLM_THINK='true')
+    assert lc.think_setting('ollama') is True
+    lc = _reload_llm_client(monkeypatch, OLLAMA_THINK='true')
+    assert lc.think_setting('ollama') is True          # legacy setting still honoured
+    lc = _reload_llm_client(monkeypatch, LLM_THINK='', OPENAI_BASE_URL='http://x/v1')
+    assert lc.think_setting('openai') is None           # empty: leave it to the server
+    assert lc.think_setting('ollama') is None
+
+
+def test_call_openai_sends_think_setting(_restore_llm_client, monkeypatch):
+    import sys, types
+    lc = _reload_llm_client(monkeypatch, OPENAI_BASE_URL='http://x/v1', LLM_THINK='true')
+    seen = {}
+
+    class _Completions:
+        def create(self, **kwargs):
+            seen.update(kwargs)
+            msg = types.SimpleNamespace(content='{"evaluation": "not_pii"}')
+            return types.SimpleNamespace(choices=[types.SimpleNamespace(message=msg)], usage=None)
+
+    class _Client:
+        def __init__(self, *a, **k):
+            self.chat = types.SimpleNamespace(completions=_Completions())
+
+    monkeypatch.setitem(sys.modules, 'openai', types.SimpleNamespace(OpenAI=_Client))
+    assert 'not_pii' in lc._call_openai('prompt', 'm')
+    assert seen['extra_body'] == {'chat_template_kwargs': {'enable_thinking': True}}
+    assert lc.check_openai_works('m')
+
+
+def _run_small_package(tmp_path, monkeypatch, caplog, **kwargs):
+    import logging, re
+    import main
+    pkg = tmp_path / 'pkg'
+    pkg.mkdir()
+    (pkg / 'a.csv').write_text('code,city\n' + ''.join(f'{10000 + i},Town{i % 40}\n' for i in range(200)))
+    monkeypatch.setattr(main, 'check_column',
+                        lambda *a, **k: {'evaluation': 'not_pii', 'reasoning': 'r', 'tabulation': ''})
+    (tmp_path / 'tmp').mkdir()
+    with caplog.at_level(logging.INFO, logger='main'):
+        main.run_package(str(pkg), str(tmp_path / 'out.xlsx'), temp_base=str(tmp_path / 'tmp'), **kwargs)
+    return [r.getMessage() for r in caplog.records if r.name == 'main']
+
+
+def test_progress_lines_have_timestamps_and_speed(tmp_path, monkeypatch, caplog):
+    import re
+    lines = _run_small_package(tmp_path, monkeypatch, caplog)
+    processing = [l for l in lines if 'Processing:' in l]
+    assert processing and all(re.match(r'\d{4}-\d\d-\d\d \d\d:\d\d:\d\d Processing: ', l) for l in processing)
+    finished = [l for l in lines if 'Finished: a.csv' in l]
+    assert len(finished) == 1
+    assert re.search(r'Finished: a\.csv — 2 columns in .* \(.* s per column\)$', finished[0])
+    so_far = [l for l in lines if 'Package so far:' in l]
+    assert len(so_far) == 1
+    assert re.search(r'\d\d:\d\d:\d\d Package so far: 2 columns in .* s per column\)$', so_far[0])
+
+
+def test_no_progress_keeps_plain_lines(tmp_path, monkeypatch, caplog):
+    lines = _run_small_package(tmp_path, monkeypatch, caplog, show_progress=False)
+    assert any(l.startswith('Processing: a.csv') for l in lines)
+    assert not any('Finished: ' in l or 'Package so far' in l for l in lines)
+
+
+def test_fmt_duration():
+    from main import _fmt_duration
+    assert _fmt_duration(12.34) == '12.3 s'
+    assert _fmt_duration(185) == '3 min 05 s'
+    assert _fmt_duration(3720) == '1 h 02 min'
+
+
+def test_prompt_puts_fixed_instructions_first_without_padding():
+    import pandas as pd
+    import column_checker
+    s1 = pd.Series([f"Person {i}" for i in range(80)], name='a')
+    s2 = pd.Series([12345678 + i for i in range(30)], name='b')
+    p1 = column_checker._build_prompt(s1, 'a', 'name', 80, 'x.dta')
+    p2 = column_checker._build_prompt(s2, 'b', 'id', 30, 'y.csv')
+    # identical prefix across columns, so servers can cache it
+    assert p1.startswith(column_checker._PROMPT_INSTRUCTIONS)
+    assert p2.startswith(column_checker._PROMPT_INSTRUCTIONS)
+    assert p1.index('Column name  : a') > len(column_checker._PROMPT_INSTRUCTIONS)
+    assert '  12345678 | 1 (3.3%)' in p2
+    assert '    ' not in p2.split('Value tabulation')[1]   # no alignment padding
+
+
+def test_prompt_and_saved_tabulation_use_the_same_sample(monkeypatch):
+    import pandas as pd
+    import column_checker
+    seen = {}
+    def fake_call(prompt, *a, **k):
+        seen['prompt'] = prompt
+        return {'reasoning': 'r', 'evaluation': 'not_pii'}
+    monkeypatch.setattr(column_checker, '_call_llm_json', fake_call)
+    s = pd.Series([f"value number {i}" for i in range(500)], name='c')  # > MAX_UNIQUE_FULL: random sample
+    result = column_checker.check_column(s, 'c', 'c', 500)
+    assert seen['prompt'].endswith(result['tabulation'])
+
+
+def test_large_dta_read_in_parallel_matches_single_process(tmp_path, monkeypatch):
+    import pandas as pd
+    import pyreadstat
+    import loader
+    df = pd.DataFrame({'treat': [0, 1, 2] * 400, 'x': [0.5, 1.25, 3.0] * 400,
+                       'name': [f"Person {i}" for i in range(1200)]})
+    path = tmp_path / 'wide.dta'
+    pyreadstat.write_dta(df, str(path), variable_value_labels={'treat': {0: 'control', 1: 'T1', 2: 'T2'}})
+    single = loader.load_data(str(path))[0][2]
+    monkeypatch.setattr(loader, 'DTA_MULTIPROCESS_MIN_BYTES', 0)   # force the parallel path
+    calls = []
+    real = pyreadstat.read_file_multiprocessing
+    monkeypatch.setattr(pyreadstat, 'read_file_multiprocessing',
+                        lambda *a, **k: calls.append(1) or real(*a, **k))
+    parallel = loader.load_data(str(path))[0][2]
+    assert calls and parallel.equals(single)
+    assert list(single['treat'][:3]) == ['control', 'T1', 'T2']
+    assert len(loader.load_data(str(path), max_rows=10)[0][2]) == 10   # row limit: one process
+
+
+def test_parallel_dta_read_falls_back_to_one_process(tmp_path, monkeypatch):
+    import pandas as pd
+    import pyreadstat
+    import loader
+    path = tmp_path / 'small.dta'
+    pyreadstat.write_dta(pd.DataFrame({'a': [1, 2, 3]}), str(path))
+    monkeypatch.setattr(loader, 'DTA_MULTIPROCESS_MIN_BYTES', 0)
+    def boom(*a, **k):
+        raise RuntimeError("pool broke")
+    monkeypatch.setattr(pyreadstat, 'read_file_multiprocessing', boom)
+    assert list(loader.load_data(str(path))[0][2]['a']) == [1, 2, 3]
+
+
+def test_max_decimals_counts_distinct_values():
+    import pandas as pd
+    import column_filter
+    assert column_filter._max_decimals(pd.Series([1.0, 2.0] * 1000)) == 0
+    assert column_filter._max_decimals(pd.Series([0.5, 12.34567, 0.5, 3.0])) == 5
+    assert column_filter._max_decimals(pd.Series([7.25] * 5000 + [7.123])) == 3
