@@ -22,6 +22,7 @@ import logging
 import os
 import pandas as pd
 import pyreadstat
+import safe_pickle
 import pyreadr
 import openpyxl
 import xlrd
@@ -70,6 +71,31 @@ def _read_dta(file_path, row_limit, encoding):
 #   df         - the loaded dataframe
 #   labels     - dict of {column_name: label} for all columns
 #   nrows      - number of rows in the dataframe
+def _flatten_pickled_frame(df):
+    """A pickled DataFrame can keep data in its index (e.g. after set_index('id')),
+    have MultiIndex or duplicate column names: make it a plain table of columns
+    with unique names."""
+    if not isinstance(df.index, pd.RangeIndex) or any(n is not None for n in df.index.names):
+        # an index level may share its name with a column: allow it, then rename below
+        df = df.reset_index(allow_duplicates=True)
+    if isinstance(df.columns, pd.MultiIndex):
+        df.columns = [' / '.join(str(p) for p in c if str(p) != '') for c in df.columns]
+    if not df.columns.is_unique:
+        used = set(df.columns)
+        seen, cols = set(), []
+        for c in df.columns:
+            if c in seen:
+                k = 1
+                while f"{c}.{k}" in used:
+                    k += 1
+                c = f"{c}.{k}"
+                used.add(c)
+            seen.add(c)
+            cols.append(c)
+        df.columns = cols
+    return df
+
+
 def load_data(file_path, max_rows=None):
     _, ext = os.path.splitext(file_path.lower())
     stem = os.path.splitext(os.path.basename(file_path))[0]
@@ -373,6 +399,30 @@ def load_data(file_path, max_rows=None):
         # else:
         #     logger.warning("Skipping unsupported format: %s (%s)", ext, file_path)
         #     return []
+
+        # --- Python pickle (.pkl / .pickle, also .gz / .bz2 / .xz compressed) ---
+        # Never pickle.load / pd.read_pickle: unpickling runs code named in the
+        # file. safe_pickle only allows what pandas / NumPy need to rebuild data.
+        elif safe_pickle.is_pickle_name(file_path):
+            try:
+                obj = safe_pickle.load(file_path)
+            except safe_pickle.UnsafePickleError as e:
+                logger.error("Skipping %s — pickle refused: %s. pii-checker only reads pickles "
+                             "that hold pandas / NumPy data, because loading anything else "
+                             "can run code from the file", file_path, e)
+                return 'unsupported'
+            tables = safe_pickle.to_tables(obj)
+            if tables is None:
+                logger.error("Skipping %s — pickle holds a %s, not a pandas DataFrame or Series "
+                             "(or a dict/list of them)", file_path, type(obj).__name__)
+                return 'unsupported'
+            outputs = []
+            for sheet, df in tables:
+                df = _flatten_pickled_frame(df)
+                if max_rows:
+                    df = df.head(max_rows)
+                outputs.append((file_path, sheet, df, _identity_labels(df), len(df)))
+            return outputs
 
         else:
             if ext in {'.json', '.parquet'}: # known unsupported data formats

@@ -26,6 +26,7 @@ It only searches for PII in tabular data. Documents such as `.pdf` or `.doc`, or
 - SAS — `.sas7bdat`, `.xpt`
 - Matlab — `.mat`
 - OpenDocument — `.ods`
+- Python pickle — `.pkl`, `.pickle` (also compressed: `.gz`, `.bz2`, `.xz`), pandas DataFrames and Series only, read with a restricted reader that refuses anything else (see METHODOLOGY.md)
 
 Archives are unpacked automatically: `.zip`, `.7z`, `.tar`, `.tar.gz`, `.tgz`, `.tar.bz2`, and `.gz` (`.rar` is not supported — extract it manually first).
 
