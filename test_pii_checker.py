@@ -327,3 +327,31 @@ def test_fmt_duration():
     assert _fmt_duration(12.34) == '12.3 s'
     assert _fmt_duration(185) == '3 min 05 s'
     assert _fmt_duration(3720) == '1 h 02 min'
+
+
+def test_prompt_puts_fixed_instructions_first_without_padding():
+    import pandas as pd
+    import column_checker
+    s1 = pd.Series([f"Person {i}" for i in range(80)], name='a')
+    s2 = pd.Series([12345678 + i for i in range(30)], name='b')
+    p1 = column_checker._build_prompt(s1, 'a', 'name', 80, 'x.dta')
+    p2 = column_checker._build_prompt(s2, 'b', 'id', 30, 'y.csv')
+    # identical prefix across columns, so servers can cache it
+    assert p1.startswith(column_checker._PROMPT_INSTRUCTIONS)
+    assert p2.startswith(column_checker._PROMPT_INSTRUCTIONS)
+    assert p1.index('Column name  : a') > len(column_checker._PROMPT_INSTRUCTIONS)
+    assert '  12345678 | 1 (3.3%)' in p2
+    assert '    ' not in p2.split('Value tabulation')[1]   # no alignment padding
+
+
+def test_prompt_and_saved_tabulation_use_the_same_sample(monkeypatch):
+    import pandas as pd
+    import column_checker
+    seen = {}
+    def fake_call(prompt, *a, **k):
+        seen['prompt'] = prompt
+        return {'reasoning': 'r', 'evaluation': 'not_pii'}
+    monkeypatch.setattr(column_checker, '_call_llm_json', fake_call)
+    s = pd.Series([f"value number {i}" for i in range(500)], name='c')  # > MAX_UNIQUE_FULL: random sample
+    result = column_checker.check_column(s, 'c', 'c', 500)
+    assert seen['prompt'].endswith(result['tabulation'])
