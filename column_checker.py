@@ -104,7 +104,9 @@ def _build_tabulation(series: pd.Series, nrows: int) -> str:
 
     def format_row(value, count):
         pct = count / nrows * 100
-        return f"  {value:<50} {count:>6} ({pct:.1f}%)"
+        # no padding: aligning values to a fixed width added about a quarter of
+        # every prompt in spaces, and the model doesn't need the alignment
+        return f"  {value} | {count} ({pct:.1f}%)"
 
     # --- send all if small enough ---
     if n_unique <= MAX_UNIQUE_FULL:
@@ -157,42 +159,49 @@ def _build_tabulation(series: pd.Series, nrows: int) -> str:
     return "\n".join(lines)
 
 
-def _build_prompt(series: pd.Series, col_name: str, label: str, nrows: int, file_name: str = '') -> str:
-    """Builds the LLM prompt for PII detection."""
-    dtype = str(series.dtype)
-    tabulation = _build_tabulation(series, nrows)
+# The fixed part of the prompt comes first and is identical for every column, so
+# a server that caches prompt prefixes (llama.cpp does by default) can reuse it
+# instead of processing it again for each column.
+_PROMPT_INSTRUCTIONS = """You are a PII detection assistant helping audit research datasets for personally identifiable information (PII).
 
-    return f"""You are a PII detection assistant helping audit research datasets for personally identifiable information (PII).
+Analyze the following column and evaluate whether it contains personally identifiable information (PII).
 
-    Analyze the following column and evaluate whether it contains personally identifiable information (PII).
+Classify the column as one of:
+- "direct_pii"         : contains data that directly identifies individuals (names, emails, phone numbers, precise locations, IP addresses)
+- "internal_id"        : unique internal identifier (respondent ID, household ID, etc.)
+- "possible_indirect"  : could help identify individuals in combination with other data (village names, detailed demographic characteristics, rare occupations, etc.)
+- "not_pii"            : categorical, coded, or clearly non-identifying data
+- "consent"            : column of the data that indicates whether respondents provided consent or any details regarding consent
 
-    File name    : {file_name}
-    Column name  : {col_name}
-    Column label : {label}
-    Data type    : {dtype}
-    Total rows   : {nrows}
+Notes:
+- It is not enough for variable name to indicate the data could be PII, the actual data have to include the relevant information too. For example if the tabulated value of column "respondent name" is "REMOVED" rather than real names, the column is not pii
+- If values look likely to be latitude or longitude coordinate, classify as direct_pii — assume the paired coordinate exists in another column
+- Survey/administrative timestamps (e.g. submission or completion time) are not PII
+- First names only (with no surnames) are indirect not direct PII
 
-    Value tabulation:
-    {tabulation}
+Respond with ONLY a JSON object. No explanation, no reasoning, no markdown outside the JSON, no text before or after. Your entire response must be exactly this:
+{
+"reasoning": "one sentence explanation",
+"evaluation": "direct_pii" | "internal_id" | "possible_indirect" | "not_pii" | "consent"
+}"""
 
-    Classify the column as one of:
-    - "direct_pii"         : contains data that directly identifies individuals (names, emails, phone numbers, precise locations, IP addresses)
-    - "internal_id"        : unique internal identifier (respondent ID, household ID, etc.)
-    - "possible_indirect"  : could help identify individuals in combination with other data (village names, detailed demographic characteristics, rare occupations, etc.)
-    - "not_pii"            : categorical, coded, or clearly non-identifying data
-    - "consent"            : column of the data that indicates whether respondents provided consent or any details regarding consent
 
-    Notes:
-    - It is not enough for variable name to indicate the data could be PII, the actual data have to include the relevant information too. For example if the tabulated value of column "respondent name" is "REMOVED" rather than real names, the column is not pii
-    - If values look likely to be latitude or longitude coordinate, classify as direct_pii — assume the paired coordinate exists in another column
-    - Survey/administrative timestamps (e.g. submission or completion time) are not PII
-    - First names only (with no surnames) are indirect not direct PII
-
-    Respond with ONLY a JSON object. No explanation, no reasoning, no markdown outside the JSON, no text before or after. Your entire response must be exactly this:
-    {{
-        "reasoning": "one sentence explanation",
-        "evaluation": "direct_pii" | "internal_id" | "possible_indirect" | "not_pii" | "consent"
-    }}"""
+def _build_prompt(series: pd.Series, col_name: str, label: str, nrows: int, file_name: str = '',
+                  tabulation: str = None) -> str:
+    """Builds the LLM prompt for PII detection: the fixed instructions first, then
+    the column. Pass tabulation to reuse one already built (its random sample
+    then matches what is saved in the results)."""
+    if tabulation is None:
+        tabulation = _build_tabulation(series, nrows)
+    return (f"{_PROMPT_INSTRUCTIONS}\n\n"
+            f"Column to evaluate:\n"
+            f"File name    : {file_name}\n"
+            f"Column name  : {col_name}\n"
+            f"Column label : {label}\n"
+            f"Data type    : {series.dtype}\n"
+            f"Total rows   : {nrows}\n"
+            f"Value tabulation (value | count (share)):\n"
+            f"{tabulation}")
 
 
 def _build_gps_prompt(col_name: str, label: str, file_name: str = '') -> str:
@@ -326,8 +335,9 @@ def check_column(series: pd.Series, col_name: str, label: str, nrows: int,
     tabulation = _build_tabulation(series, nrows)
     pattern_result = evaluate_patterns(series, col_name, label)
 
+    prompt = _build_prompt(series, col_name, label, nrows, file_name, tabulation=tabulation)
+
     if test_mode:
-        prompt = _build_prompt(series, col_name, label, nrows, file_name)
         print(f"\n{'=' * 60}")
         print(f"TEST MODE — column: {col_name} / label: {label} [STANDARD CHECK]")
         print(f"{'=' * 60}")
@@ -341,7 +351,6 @@ def check_column(series: pd.Series, col_name: str, label: str, nrows: int,
             'tabulation': tabulation,
         }
 
-    prompt = _build_prompt(series, col_name, label, nrows, file_name)
     parsed = _call_llm_json(prompt, col_name, 'evaluation', provider, model)
 
     if parsed:

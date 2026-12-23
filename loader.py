@@ -22,6 +22,7 @@ import logging
 import os
 import pandas as pd
 import pyreadstat
+import safe_pickle
 import pyreadr
 import openpyxl
 import xlrd
@@ -40,6 +41,29 @@ def _pyreadstat_labels(df, meta):
     return {col: label if label else col
             for col, label in zip(meta.column_names, meta.column_labels)}
 
+# Stata files at least this large are read with several processes (pyreadstat splits the
+# rows between them); below it, starting the processes costs more than it saves.
+DTA_MULTIPROCESS_MIN_BYTES = 50 * 1024 * 1024
+DTA_MAX_PROCESSES = 4
+
+def _is_encoding_error(e_str):
+    return ('codec can' in e_str or 'decode' in e_str or 'character set' in e_str
+            or 'convert string' in e_str)
+
+def _read_dta(file_path, row_limit, encoding):
+    """pyreadstat.read_dta, using several processes for large files when all rows are read."""
+    kwargs = dict(apply_value_formats=True, encoding=encoding)
+    n_processes = min(DTA_MAX_PROCESSES, os.cpu_count() or 1)
+    if row_limit == 0 and n_processes > 1 and os.path.getsize(file_path) >= DTA_MULTIPROCESS_MIN_BYTES:
+        try:
+            return pyreadstat.read_file_multiprocessing(pyreadstat.read_dta, file_path,
+                                                        num_processes=n_processes, **kwargs)
+        except Exception as e:
+            if _is_encoding_error(str(e)):
+                raise
+            logger.info("Parallel read failed for %s (%s) — reading in one process", file_path, e)
+    return pyreadstat.read_dta(file_path, row_limit=row_limit, **kwargs)
+
 # Function that reads data files in a way depending on the file format
 # Returns a list of tuples: (file_path, sheet_name, df, labels, nrows)
 #   file_path  - full path to the file
@@ -47,6 +71,31 @@ def _pyreadstat_labels(df, meta):
 #   df         - the loaded dataframe
 #   labels     - dict of {column_name: label} for all columns
 #   nrows      - number of rows in the dataframe
+def _flatten_pickled_frame(df):
+    """A pickled DataFrame can keep data in its index (e.g. after set_index('id')),
+    have MultiIndex or duplicate column names: make it a plain table of columns
+    with unique names."""
+    if not isinstance(df.index, pd.RangeIndex) or any(n is not None for n in df.index.names):
+        # an index level may share its name with a column: allow it, then rename below
+        df = df.reset_index(allow_duplicates=True)
+    if isinstance(df.columns, pd.MultiIndex):
+        df.columns = [' / '.join(str(p) for p in c if str(p) != '') for c in df.columns]
+    if not df.columns.is_unique:
+        used = set(df.columns)
+        seen, cols = set(), []
+        for c in df.columns:
+            if c in seen:
+                k = 1
+                while f"{c}.{k}" in used:
+                    k += 1
+                c = f"{c}.{k}"
+                used.add(c)
+            seen.add(c)
+            cols.append(c)
+        df.columns = cols
+    return df
+
+
 def load_data(file_path, max_rows=None):
     _, ext = os.path.splitext(file_path.lower())
     stem = os.path.splitext(os.path.basename(file_path))[0]
@@ -173,8 +222,7 @@ def load_data(file_path, max_rows=None):
             # --- try pyreadstat first (preserves labels) ---
             for enc in ['utf-8', 'latin-1', 'cp1252', 'cp1250', 'cp1251', 'cp1256']:
                 try:
-                    df, meta = pyreadstat.read_dta(file_path, apply_value_formats=True,
-                                                   row_limit=max_rows or 0, encoding=enc)
+                    df, meta = _read_dta(file_path, row_limit=max_rows or 0, encoding=enc)
                     break
                 except Exception as e:
                     e_str = str(e)
@@ -183,7 +231,7 @@ def load_data(file_path, max_rows=None):
                         df, meta = pyreadstat.read_dta(file_path, apply_value_formats=True,
                                                        row_limit=10000, encoding=enc)
                         break
-                    elif 'codec can' in e_str or 'decode' in e_str or 'character set' in e_str or 'convert string' in e_str:
+                    elif _is_encoding_error(e_str):
                         continue
                     else:
                         raise
@@ -351,6 +399,30 @@ def load_data(file_path, max_rows=None):
         # else:
         #     logger.warning("Skipping unsupported format: %s (%s)", ext, file_path)
         #     return []
+
+        # --- Python pickle (.pkl / .pickle, also .gz / .bz2 / .xz compressed) ---
+        # Never pickle.load / pd.read_pickle: unpickling runs code named in the
+        # file. safe_pickle only allows what pandas / NumPy need to rebuild data.
+        elif safe_pickle.is_pickle_name(file_path):
+            try:
+                obj = safe_pickle.load(file_path)
+            except safe_pickle.UnsafePickleError as e:
+                logger.error("Skipping %s — pickle refused: %s. pii-checker only reads pickles "
+                             "that hold pandas / NumPy data, because loading anything else "
+                             "can run code from the file", file_path, e)
+                return 'unsupported'
+            tables = safe_pickle.to_tables(obj)
+            if tables is None:
+                logger.error("Skipping %s — pickle holds a %s, not a pandas DataFrame or Series "
+                             "(or a dict/list of them)", file_path, type(obj).__name__)
+                return 'unsupported'
+            outputs = []
+            for sheet, df in tables:
+                df = _flatten_pickled_frame(df)
+                if max_rows:
+                    df = df.head(max_rows)
+                outputs.append((file_path, sheet, df, _identity_labels(df), len(df)))
+            return outputs
 
         else:
             if ext in {'.json', '.parquet'}: # known unsupported data formats

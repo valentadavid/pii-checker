@@ -4,7 +4,7 @@ This describes how this tool works. See [README.md](README.md) for installation 
 
 **1. Data preparation**
 
-Replication packages are unzipped (archive formats supported: `.zip`, `.7z`, `.tar`, `.tar.gz`, `.tgz`, `.tar.bz2`, and `.gz`; `.rar` is not supported), junk files (`.DS_Store`, `__MACOSX`, etc.) are removed, and duplicate files (by content hash) are detected so they're only evaluated once. Data files are then loaded if their format is supported: plain text tabular data (CSV/TSV/TAB/TXT/DAT — delimiter auto-detected), Excel (`.xls`/`.xlsx`), OpenDocument (`.ods`), Stata (`.dta`), SPSS (`.sav`/`.zsav`/`.por`), SAS (`.sas7bdat`/`.xpt`), MATLAB (`.mat`), and R (`.rds`/`.rdata`/`.rda`, data-frame-like objects only). Variable labels are used where the format carries them (Stata/SPSS/SAS), since a label like "Respondent full name" is a useful signal even when the column name is a generic `q12`. JSON, Parquet, and tabular data embedded in `.doc`/`.docx`/PDF are not yet supported.
+Replication packages are unzipped (archive formats supported: `.zip`, `.7z`, `.tar`, `.tar.gz`, `.tgz`, `.tar.bz2`, and `.gz`; `.rar` is not supported), junk files (`.DS_Store`, `__MACOSX`, etc.) are removed, and duplicate files (by content hash) are detected so they're only evaluated once. Data files are then loaded if their format is supported: plain text tabular data (CSV/TSV/TAB/TXT/DAT — delimiter auto-detected), Excel (`.xls`/`.xlsx`), OpenDocument (`.ods`), Stata (`.dta`), SPSS (`.sav`/`.zsav`/`.por`), SAS (`.sas7bdat`/`.xpt`), MATLAB (`.mat`), R (`.rds`/`.rdata`/`.rda`, data-frame-like objects only), and Python pickles (`.pkl`/`.pickle`, also `.bz2`/`.xz`-compressed; a pandas DataFrame or Series, or a dict or list of them). A pickle names the functions to call when it is loaded, so loading one normally runs code chosen by whoever wrote it; pii-checker never uses `pickle.load` or `pandas.read_pickle` on them. Its own reader (`safe_pickle.py`) only lets a pickle use the classes and functions pandas and NumPy need to rebuild data, and refuses the whole file, before importing or calling anything, if it asks for anything else; the refusal is listed in the Issues sheet. A pickled DataFrame's index is turned back into columns, since identifiers often sit there after `set_index`. Variable labels are used where the format carries them (Stata/SPSS/SAS), since a label like "Respondent full name" is a useful signal even when the column name is a generic `q12`. JSON, Parquet, and tabular data embedded in `.doc`/`.docx`/PDF are not yet supported.
 
 **2. Column filtering**
 
@@ -41,7 +41,7 @@ Filtered-in columns aren't sent to the LLM as raw values — a value tabulation 
 
 **4. LLM evaluation**
 
-The tabulation of data, along with column name, label, data type, and row count, is sent to the configured LLM in a single fixed prompt, asking for a JSON response with `reasoning` and `evaluation`. Possible `evaluation` values:
+The tabulation of data, along with column name, label, data type, and row count, is sent to the configured LLM in a single fixed prompt, asking for a JSON response with `reasoning` and `evaluation`. The fixed instructions come first and the column's details last, so a server that caches prompt prefixes (llama.cpp does by default) processes the instructions only once; the tabulation lists each value as `value | count (share)`, without padding. Possible `evaluation` values:
 
 - **direct_pii** — directly identifies individuals (names, emails, phone numbers, precise locations/coordinates, IP addresses)
 - **internal_id** — unique internal identifier (respondent ID, household ID, etc.)
@@ -71,5 +71,5 @@ For our paper — [*On the Prevalence of Personally Identifiable Information (PI
 
 - It is designed to detect **direct identifiers**. Columns may also be flagged as possible indirect identifiers, but there is no holistic evaluation of overall reidentification risk.
 - It only searches for PII in **tabular data** — documents (`.pdf`, `.doc`) and multimedia files are not evaluated.
-- Supported file formats: Excel (`.xls`, `.xlsx`), plain text data (`.csv`, `.tsv`, `.tab`, `.txt`, `.dat`), Stata (`.dta`), R (`.rds`, `.rdata`, `.rda`), SPSS (`.sav`, `.zsav`, `.por`), SAS (`.sas7bdat`, `.xpt`), Matlab (`.mat`), and OpenDocument Spreadsheet (`.ods`).
+- Supported file formats: Excel (`.xls`, `.xlsx`), plain text data (`.csv`, `.tsv`, `.tab`, `.txt`, `.dat`), Stata (`.dta`), R (`.rds`, `.rdata`, `.rda`), SPSS (`.sav`, `.zsav`, `.por`), SAS (`.sas7bdat`, `.xpt`), Matlab (`.mat`), OpenDocument Spreadsheet (`.ods`), and Python pickles (`.pkl`, `.pickle`).
 - With the default local Ollama setup, no data ever leaves your computer. A third-party API (Anthropic/OpenAI) is only ever used if you deliberately opt into one, and that's only recommended for testing or benchmarking on synthetic data, not on data that may contain real PII.
