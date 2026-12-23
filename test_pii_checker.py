@@ -357,6 +357,39 @@ def test_prompt_and_saved_tabulation_use_the_same_sample(monkeypatch):
     assert seen['prompt'].endswith(result['tabulation'])
 
 
+def test_large_dta_read_in_parallel_matches_single_process(tmp_path, monkeypatch):
+    import pandas as pd
+    import pyreadstat
+    import loader
+    df = pd.DataFrame({'treat': [0, 1, 2] * 400, 'x': [0.5, 1.25, 3.0] * 400,
+                       'name': [f"Person {i}" for i in range(1200)]})
+    path = tmp_path / 'wide.dta'
+    pyreadstat.write_dta(df, str(path), variable_value_labels={'treat': {0: 'control', 1: 'T1', 2: 'T2'}})
+    single = loader.load_data(str(path))[0][2]
+    monkeypatch.setattr(loader, 'DTA_MULTIPROCESS_MIN_BYTES', 0)   # force the parallel path
+    calls = []
+    real = pyreadstat.read_file_multiprocessing
+    monkeypatch.setattr(pyreadstat, 'read_file_multiprocessing',
+                        lambda *a, **k: calls.append(1) or real(*a, **k))
+    parallel = loader.load_data(str(path))[0][2]
+    assert calls and parallel.equals(single)
+    assert list(single['treat'][:3]) == ['control', 'T1', 'T2']
+    assert len(loader.load_data(str(path), max_rows=10)[0][2]) == 10   # row limit: one process
+
+
+def test_parallel_dta_read_falls_back_to_one_process(tmp_path, monkeypatch):
+    import pandas as pd
+    import pyreadstat
+    import loader
+    path = tmp_path / 'small.dta'
+    pyreadstat.write_dta(pd.DataFrame({'a': [1, 2, 3]}), str(path))
+    monkeypatch.setattr(loader, 'DTA_MULTIPROCESS_MIN_BYTES', 0)
+    def boom(*a, **k):
+        raise RuntimeError("pool broke")
+    monkeypatch.setattr(pyreadstat, 'read_file_multiprocessing', boom)
+    assert list(loader.load_data(str(path))[0][2]['a']) == [1, 2, 3]
+
+
 def test_max_decimals_counts_distinct_values():
     import pandas as pd
     import column_filter
